@@ -40,6 +40,7 @@ class SyncEngine {
     'transaction': '/transactions',
     'budget': '/budgets',
     'goal': '/goals',
+    'deposit': '/deposits',
   };
 
   static const _tables = {
@@ -50,6 +51,7 @@ class SyncEngine {
     'transaction': 'transactions',
     'budget': 'budgets',
     'goal': 'goals',
+    'deposit': 'deposits',
   };
 
   static const _refKeys = ['accountId', 'toAccountId', 'categoryId', 'parentId', 'contactId', 'loanId'];
@@ -168,29 +170,22 @@ class SyncEngine {
   }
 
   Future<void> _pull() async {
-    final results = await Future.wait([
-      api.fetchAccounts(),
-      api.fetchCategories(),
-      api.fetchContacts(),
-      api.fetchTags(),
-      api.fetchBudgets(),
-      api.fetchGoals(),
-    ]);
-    final transactions = await api.fetchAllTransactions();
-    await db.replaceServerSnapshot(
-      accounts: results[0] as List<AccountModel>,
-      categories: results[1] as List<CategoryModel>,
-      contacts: results[2] as List<ContactModel>,
-      tags: results[3] as List<TagModel>,
-      budgets: results[4] as List<BudgetModel>,
-      goals: results[5] as List<GoalModel>,
-      transactions: transactions,
+    final resp = await api.fetchSync(since: config.syncCursor);
+    await db.applyDeltaSnapshot(
+      full: resp.full,
+      accounts: resp.accounts,
+      categories: resp.categories,
+      contacts: resp.contacts,
+      tags: resp.tags,
+      budgets: resp.budgets,
+      goals: resp.goals,
+      deposits: resp.deposits,
+      transactions: resp.transactions,
+      deleted: resp.deleted,
     );
-    try {
-      final (user, plan) = await api.me();
-      await config.setCachedUser(user);
-      await config.setCachedPlan(plan);
-    } catch (_) {}
+    await config.setSyncCursor(resp.serverTime);
+    if (resp.user != null) await config.setCachedUser(resp.user);
+    if (resp.plan != null) await config.setCachedPlan(resp.plan);
   }
 }
 

@@ -12,11 +12,11 @@ class PlanningScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return const DefaultTabController(
-      length: 2,
+      length: 3,
       child: Column(
         children: [
-          TabBar(tabs: [Tab(text: 'Budgets'), Tab(text: 'Savings goals')]),
-          Expanded(child: TabBarView(children: [_BudgetsTab(), _GoalsTab()])),
+          TabBar(tabs: [Tab(text: 'Budgets'), Tab(text: 'Goals'), Tab(text: 'DPS & FDR')]),
+          Expanded(child: TabBarView(children: [_BudgetsTab(), _GoalsTab(), _DepositsTab()])),
         ],
       ),
     );
@@ -487,5 +487,357 @@ class _SheetHeader extends StatelessWidget {
           if (onDelete != null) IconButton(onPressed: onDelete, icon: const Icon(Icons.delete_outline, color: kExpense)),
         ]),
       );
+}
+
+// ── Deposits (DPS / FDR / Sanchaypatra / Somiti) ─────────────────────────────
+
+class _DepositsTab extends ConsumerWidget {
+  const _DepositsTab();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final deposits = ref.watch(depositsProvider);
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      floatingActionButton: FloatingActionButton(
+        heroTag: 'deposit-fab',
+        onPressed: () => showFormSheet(context, const DepositForm()),
+        child: const Icon(Icons.add),
+      ),
+      body: AsyncBody(
+        value: deposits,
+        builder: (list) {
+          if (list.isEmpty) {
+            return const EmptyState(
+              icon: Icons.account_balance_outlined,
+              title: 'No DPS or FDR schemes',
+              message: 'Track bank DPS, FDR, Sanchaypatra, or Somiti installments and maturity dates.',
+            );
+          }
+          final active = list.where((d) => d.isActive);
+          final totalPrincipal = active.fold<double>(0, (s, d) => s + d.principal);
+          final totalMonthly = active.fold<double>(0, (s, d) => s + (d.monthlyInstallment ?? 0));
+          return ListView(
+            padding: const EdgeInsets.only(top: 8, bottom: 96),
+            children: [
+              SectionCard(
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('Total deposited', style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+                          Money(totalPrincipal, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                        ],
+                      ),
+                    ),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('Monthly DPS/Somiti', style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+                          Money(totalMonthly, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: kBrand)),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              for (final d in list) _DepositCard(deposit: d),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _DepositCard extends ConsumerWidget {
+  final DepositSchemeModel deposit;
+  const _DepositCard({required this.deposit});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final d = deposit;
+    return Opacity(
+      opacity: d.isActive ? 1 : 0.55,
+      child: Card(
+        margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: () => showFormSheet(context, DepositForm(existing: d)),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Row(
+                        children: [
+                          Flexible(child: Text(d.name, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 16))),
+                          PendingBadge(pending: d.isPendingSync),
+                        ],
+                      ),
+                    ),
+                    Chip(
+                      label: Text(d.type.label, style: const TextStyle(fontSize: 11)),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  [
+                    if (d.institution != null) d.institution!,
+                    if (d.autoDeduct) 'Auto-recurring',
+                    if (d.profitRate != null) '${d.profitRate!.toStringAsFixed(1)}% p.a.',
+                    if (d.maturityDate != null)
+                      d.isMatured ? 'Matured' : 'Matures ${Formatters.friendlyDate(d.maturityDate)}',
+                  ].join(' · '),
+                  style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Money(d.principal, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                    if (d.maturityAmount != null) ...[
+                      Text('  →  ', style: TextStyle(color: Colors.grey.shade500)),
+                      Money(d.maturityAmount!, style: const TextStyle(color: kIncome, fontWeight: FontWeight.w600)),
+                    ],
+                    const Spacer(),
+                    if (d.isActive && d.monthlyInstallment != null && d.monthlyInstallment! > 0)
+                      TextButton.icon(
+                        onPressed: () async {
+                          final db = ref.read(databaseProvider);
+                          await db.contributeToDeposit(d.id, d.monthlyInstallment!);
+                          if (d.accountId != null) {
+                            await db.saveTransaction(
+                              kind: TxnKind.EXPENSE,
+                              amount: d.monthlyInstallment!,
+                              txnDate: Formatters.todayIso(),
+                              accountId: d.accountId!,
+                              notes: '${d.name} installment',
+                            );
+                          }
+                          await ref.read(syncControllerProvider.notifier).afterLocalWrite();
+                          if (context.mounted) {
+                            showSnack(
+                              context,
+                              d.accountId != null
+                                  ? 'Paid ${money(ref, d.monthlyInstallment!)} & deducted from ${d.accountName ?? 'account'}'
+                                  : 'Added ${money(ref, d.monthlyInstallment!)} installment',
+                            );
+                          }
+                        },
+                        icon: const Icon(Icons.add, size: 18),
+                        label: Text(money(ref, d.monthlyInstallment!)),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class DepositForm extends ConsumerStatefulWidget {
+  final DepositSchemeModel? existing;
+  const DepositForm({super.key, this.existing});
+
+  @override
+  ConsumerState<DepositForm> createState() => _DepositFormState();
+}
+
+class _DepositFormState extends ConsumerState<DepositForm> {
+  final _name = TextEditingController();
+  final _institution = TextEditingController();
+  final _principal = TextEditingController();
+  final _monthly = TextEditingController();
+  final _rate = TextEditingController();
+  final _maturityAmt = TextEditingController();
+  final _notes = TextEditingController();
+  DepositSchemeType _type = DepositSchemeType.DPS;
+  late String _startDate;
+  String? _maturityDate;
+  int? _accountId;
+  bool _autoDeduct = false;
+  bool _isActive = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    final e = widget.existing;
+    if (e != null) {
+      _name.text = e.name;
+      _institution.text = e.institution ?? '';
+      _principal.text = e.principal == 0 ? '' : e.principal.toStringAsFixed(0);
+      _monthly.text = e.monthlyInstallment?.toStringAsFixed(0) ?? '';
+      _rate.text = e.profitRate?.toString() ?? '';
+      _maturityAmt.text = e.maturityAmount?.toStringAsFixed(0) ?? '';
+      _notes.text = e.notes ?? '';
+      _type = e.type;
+      _startDate = e.startDate;
+      _maturityDate = e.maturityDate;
+      _accountId = e.accountId;
+      _autoDeduct = e.autoDeduct;
+      _isActive = e.isActive;
+    } else {
+      _startDate = Formatters.todayIso();
+    }
+  }
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _institution.dispose();
+    _principal.dispose();
+    _monthly.dispose();
+    _rate.dispose();
+    _maturityAmt.dispose();
+    _notes.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    if (_name.text.trim().isEmpty) return setState(() => _error = 'Enter a name');
+    final principal = _principal.text.trim().isEmpty ? 0.0 : parseAmount(_principal.text);
+    if (principal == null || principal < 0) return setState(() => _error = 'Enter a valid principal amount');
+    final monthly = _monthly.text.trim().isEmpty ? null : parseAmount(_monthly.text);
+    final rate = _rate.text.trim().isEmpty ? null : parseAmount(_rate.text);
+    final matAmt = _maturityAmt.text.trim().isEmpty ? null : parseAmount(_maturityAmt.text);
+    if (_maturityDate != null && _maturityDate!.compareTo(_startDate) < 0) {
+      return setState(() => _error = 'Maturity date cannot be before start date');
+    }
+    if (_autoDeduct) {
+      if (_accountId == null) return setState(() => _error = 'Link an account to enable monthly auto-deduction');
+      if (monthly == null || monthly <= 0) {
+        return setState(() => _error = 'Enter a monthly installment greater than 0 for auto-deduction');
+      }
+    }
+
+    await ref.read(databaseProvider).saveDeposit(
+          id: widget.existing?.id,
+          name: _name.text,
+          type: _type,
+          institution: _institution.text,
+          principal: principal,
+          monthlyInstallment: monthly,
+          profitRate: rate,
+          startDate: _startDate,
+          maturityDate: _maturityDate,
+          maturityAmount: matAmt,
+          accountId: _accountId,
+          autoDeduct: _autoDeduct,
+          notes: _notes.text,
+          isActive: _isActive,
+        );
+    await ref.read(syncControllerProvider.notifier).afterLocalWrite();
+    if (mounted) Navigator.pop(context);
+  }
+
+  Future<void> _delete() async {
+    if (!await confirmDialog(context, title: 'Delete deposit scheme?', message: 'This removes the scheme record.')) return;
+    await ref.read(databaseProvider).deleteDeposit(widget.existing!.id);
+    await ref.read(syncControllerProvider.notifier).afterLocalWrite();
+    if (mounted) Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final accounts = ref.watch(accountsProvider(false)).value ?? const <AccountModel>[];
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _SheetHeader(
+            title: widget.existing == null ? 'New DPS / FDR' : 'Edit deposit scheme',
+            onDelete: widget.existing == null ? null : _delete,
+          ),
+          TextField(controller: _name, decoration: const InputDecoration(labelText: 'Name (e.g. DBBL 5-Year DPS)')),
+          const SizedBox(height: 12),
+          DropdownButtonFormField<DepositSchemeType>(
+            initialValue: _type,
+            decoration: const InputDecoration(labelText: 'Type'),
+            items: [for (final t in DepositSchemeType.values) DropdownMenuItem(value: t, child: Text(t.label))],
+            onChanged: (v) => setState(() => _type = v ?? _type),
+          ),
+          const SizedBox(height: 12),
+          TextField(controller: _institution, decoration: const InputDecoration(labelText: 'Bank / Institution (optional)')),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _principal,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            decoration: const InputDecoration(labelText: 'Total deposited / principal'),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _monthly,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            decoration: const InputDecoration(labelText: 'Monthly installment (DPS / Somiti, optional)'),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _rate,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  decoration: const InputDecoration(labelText: 'Profit rate (%)'),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: TextField(
+                  controller: _maturityAmt,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  decoration: const InputDecoration(labelText: 'Maturity value'),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          DateField(label: 'Start date', value: _startDate, onChanged: (v) => setState(() => _startDate = v ?? _startDate)),
+          const SizedBox(height: 12),
+          DateField(label: 'Maturity date (optional)', value: _maturityDate, clearable: true, onChanged: (v) => setState(() => _maturityDate = v)),
+          const SizedBox(height: 12),
+          DropdownButtonFormField<int?>(
+            initialValue: accounts.any((a) => a.id == _accountId) ? _accountId : null,
+            decoration: const InputDecoration(labelText: 'Linked account (optional)'),
+            items: [
+              const DropdownMenuItem<int?>(value: null, child: Text('— None —')),
+              for (final a in accounts) DropdownMenuItem<int?>(value: a.id, child: Text(a.name)),
+            ],
+            onChanged: (v) => setState(() => _accountId = v),
+          ),
+          const SizedBox(height: 12),
+          TextField(controller: _notes, maxLines: 2, decoration: const InputDecoration(labelText: 'Notes (optional)')),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Auto-deduct monthly'),
+            subtitle: const Text('Automatically deducts installment from linked account every month'),
+            value: _autoDeduct,
+            onChanged: (v) => setState(() => _autoDeduct = v),
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Active scheme'),
+            value: _isActive,
+            onChanged: (v) => setState(() => _isActive = v),
+          ),
+          if (_error != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(_error!, style: const TextStyle(color: kExpense))),
+          const SizedBox(height: 16),
+          FilledButton(onPressed: _save, child: const Text('Save')),
+        ],
+      ),
+    );
+  }
 }
 

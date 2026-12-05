@@ -31,6 +31,7 @@ class TransactionForm extends ConsumerStatefulWidget {
 class _TransactionFormState extends ConsumerState<TransactionForm> {
   late TxnKind _kind;
   final _amount = TextEditingController();
+  final _feeAmount = TextEditingController();
   final _notes = TextEditingController();
   late String _date;
   String? _dueDate;
@@ -51,6 +52,7 @@ class _TransactionFormState extends ConsumerState<TransactionForm> {
     if (e != null) {
       _kind = e.kind;
       _amount.text = _fmt(e.amount);
+      _feeAmount.text = e.feeAmount > 0 ? _fmt(e.feeAmount) : '';
       _notes.text = e.notes ?? '';
       _date = e.txnDate;
       _dueDate = e.dueDate;
@@ -79,15 +81,19 @@ class _TransactionFormState extends ConsumerState<TransactionForm> {
   @override
   void dispose() {
     _amount.dispose();
+    _feeAmount.dispose();
     _notes.dispose();
     super.dispose();
   }
 
   Future<void> _save() async {
     final amount = parseAmount(_amount.text);
+    final fee = _feeAmount.text.trim().isEmpty ? 0.0 : parseAmount(_feeAmount.text);
     String? err;
     if (amount == null || amount <= 0) {
       err = 'Enter an amount greater than 0';
+    } else if (fee == null || fee < 0) {
+      err = 'Fee must be 0 or greater';
     } else if (_accountId == null) {
       err = 'Choose an account';
     } else if (_kind == TxnKind.TRANSFER && (_toAccountId == null || _toAccountId == _accountId)) {
@@ -110,6 +116,7 @@ class _TransactionFormState extends ConsumerState<TransactionForm> {
             id: widget.existing?.id,
             kind: _kind,
             amount: amount!,
+            feeAmount: fee ?? 0,
             txnDate: _date,
             accountId: _accountId!,
             toAccountId: _toAccountId,
@@ -203,6 +210,16 @@ class _TransactionFormState extends ConsumerState<TransactionForm> {
             style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w600),
             decoration: InputDecoration(
               labelText: 'Amount',
+              prefixText: '${Formatters.currencySymbol(ref.watch(sessionProvider).currency)} ',
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _feeAmount,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            decoration: InputDecoration(
+              labelText: 'Fee / Charge (optional)',
+              hintText: 'bKash/Nagad cash-out or bank fee',
               prefixText: '${Formatters.currencySymbol(ref.watch(sessionProvider).currency)} ',
             ),
           ),

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:dio/dio.dart';
 
 import '../../core/config/app_config.dart';
+import '../local/app_database.dart';
 import '../models/models.dart';
 
 /// Thrown for any API failure. [isNetwork] means the server could not be reached
@@ -45,6 +46,38 @@ class ApiException implements Exception {
 class LoginResult {
   final AppUser user;
   const LoginResult(this.user);
+}
+
+class SyncPullResponse {
+  final String serverTime;
+  final bool full;
+  final AppUser? user;
+  final PlanInfo? plan;
+  final List<AccountModel> accounts;
+  final List<CategoryModel> categories;
+  final List<ContactModel> contacts;
+  final List<TagModel> tags;
+  final List<TransactionModel> transactions;
+  final List<BudgetModel> budgets;
+  final List<GoalModel> goals;
+  final List<DepositSchemeModel> deposits;
+  final List<SyncTombstoneRecord> deleted;
+
+  const SyncPullResponse({
+    required this.serverTime,
+    required this.full,
+    this.user,
+    this.plan,
+    required this.accounts,
+    required this.categories,
+    required this.contacts,
+    required this.tags,
+    required this.transactions,
+    required this.budgets,
+    required this.goals,
+    required this.deposits,
+    required this.deleted,
+  });
 }
 
 class ApiClient {
@@ -258,6 +291,27 @@ class ApiClient {
   }
 
   Future<List<GoalModel>> fetchGoals() async => _list(await get('/goals')).map(GoalModel.fromApi).toList();
+
+  /// Incremental delta sync (or full initial snapshot when [since] is null).
+  Future<SyncPullResponse> fetchSync({String? since}) async {
+    final data = await get('/sync', query: since != null ? {'since': since} : null) as Map;
+    final changes = Map<String, dynamic>.from(data['changes'] as Map);
+    return SyncPullResponse(
+      serverTime: data['serverTime'] as String,
+      full: data['full'] == true,
+      user: data['user'] is Map ? AppUser.fromJson(Map<String, dynamic>.from(data['user'] as Map)) : null,
+      plan: data['plan'] is Map ? PlanInfo.fromJson(Map<String, dynamic>.from(data['plan'] as Map)) : null,
+      accounts: _list(changes['accounts']).map(AccountModel.fromApi).toList(),
+      categories: _list(changes['categories']).map(CategoryModel.fromApi).toList(),
+      contacts: _list(changes['contacts']).map(ContactModel.fromApi).toList(),
+      tags: _list(changes['tags']).map(TagModel.fromApi).toList(),
+      transactions: _list(changes['transactions']).map(TransactionModel.fromApi).toList(),
+      budgets: _list(changes['budgets']).map(BudgetModel.fromApi).toList(),
+      goals: _list(changes['goals']).map(GoalModel.fromApi).toList(),
+      deposits: changes['deposits'] is List ? _list(changes['deposits']).map(DepositSchemeModel.fromApi).toList() : const [],
+      deleted: _list(data['deleted']).map(SyncTombstoneRecord.fromApi).toList(),
+    );
+  }
 
   /// All transactions, page by page (server caps perPage at 100).
   Future<List<TransactionModel>> fetchAllTransactions() async {

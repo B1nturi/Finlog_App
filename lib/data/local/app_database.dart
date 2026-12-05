@@ -7,9 +7,23 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart' as sqflite;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../core/utils/formatters.dart';
 import '../models/models.dart';
+
+const _uuid = Uuid();
+
+class SyncTombstoneRecord {
+  final String entity;
+  final int entityId;
+  const SyncTombstoneRecord({required this.entity, required this.entityId});
+
+  factory SyncTombstoneRecord.fromApi(Map<String, dynamic> j) => SyncTombstoneRecord(
+        entity: j['entity'] as String,
+        entityId: (j['entityId'] as num).toInt(),
+      );
+}
 
 int _count(List<Map<String, Object?>> rows) {
   if (rows.isEmpty) return 0;
@@ -51,9 +65,33 @@ class AppDatabase {
     return factory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 1,
+        version: 5,
         onCreate: (db, _) async {
           await _createSchema(db);
+        },
+        onUpgrade: (db, oldVersion, newVersion) async {
+          if (oldVersion < 2) {
+            for (final table in [
+              'accounts',
+              'categories',
+              'contacts',
+              'tags',
+              'transactions',
+              'budgets',
+              'goals',
+            ]) {
+              await db.execute('ALTER TABLE $table ADD COLUMN client_id TEXT');
+            }
+          }
+          if (oldVersion < 3) {
+            await db.execute('ALTER TABLE accounts ADD COLUMN opening_balance REAL NOT NULL DEFAULT 0');
+            await db.execute('ALTER TABLE transactions ADD COLUMN fee_amount REAL NOT NULL DEFAULT 0');
+          }
+          if (oldVersion < 4) {
+            await _createDepositsTable(db);
+          } else if (oldVersion < 5) {
+            await db.execute('ALTER TABLE deposits ADD COLUMN auto_deduct INTEGER NOT NULL DEFAULT 0');
+          }
         },
       ),
     );
@@ -80,11 +118,13 @@ class AppDatabase {
         name TEXT NOT NULL,
         type TEXT NOT NULL,
         currency TEXT NOT NULL DEFAULT 'BDT',
+        opening_balance REAL NOT NULL DEFAULT 0,
         color TEXT,
         icon TEXT,
         exclude_from_total INTEGER NOT NULL DEFAULT 0,
         sort_order INTEGER NOT NULL DEFAULT 0,
         archived_at TEXT,
+        client_id TEXT,
         sync_status TEXT NOT NULL DEFAULT 'synced'
       )
     ''');
@@ -99,6 +139,7 @@ class AppDatabase {
         icon TEXT,
         color TEXT,
         archived_at TEXT,
+        client_id TEXT,
         sync_status TEXT NOT NULL DEFAULT 'synced'
       )
     ''');
@@ -112,6 +153,7 @@ class AppDatabase {
         email TEXT,
         notes TEXT,
         archived_at TEXT,
+        client_id TEXT,
         sync_status TEXT NOT NULL DEFAULT 'synced'
       )
     ''');
@@ -121,6 +163,7 @@ class AppDatabase {
         id INTEGER PRIMARY KEY,
         name TEXT NOT NULL,
         color TEXT,
+        client_id TEXT,
         sync_status TEXT NOT NULL DEFAULT 'synced'
       )
     ''');
@@ -130,6 +173,7 @@ class AppDatabase {
         id INTEGER PRIMARY KEY,
         kind TEXT NOT NULL,
         amount REAL NOT NULL,
+        fee_amount REAL NOT NULL DEFAULT 0,
         txn_date TEXT NOT NULL,
         account_id INTEGER NOT NULL,
         to_account_id INTEGER,
@@ -139,6 +183,7 @@ class AppDatabase {
         due_date TEXT,
         loan_id INTEGER,
         created_at TEXT NOT NULL,
+        client_id TEXT,
         sync_status TEXT NOT NULL DEFAULT 'synced'
       )
     ''');
@@ -163,6 +208,7 @@ class AppDatabase {
         alert_threshold INTEGER NOT NULL DEFAULT 80,
         rollover INTEGER NOT NULL DEFAULT 0,
         is_active INTEGER NOT NULL DEFAULT 1,
+        client_id TEXT,
         sync_status TEXT NOT NULL DEFAULT 'synced'
       )
     ''');
@@ -178,6 +224,7 @@ class AppDatabase {
         color TEXT,
         icon TEXT,
         achieved_at TEXT,
+        client_id TEXT,
         sync_status TEXT NOT NULL DEFAULT 'synced'
       )
     ''');
@@ -194,6 +241,30 @@ class AppDatabase {
         created_at TEXT NOT NULL
       )
     ''');
+    await _createDepositsTable(db);
+  }
+
+  Future<void> _createDepositsTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS deposits (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        type TEXT NOT NULL DEFAULT 'DPS',
+        institution TEXT,
+        principal REAL NOT NULL DEFAULT 0,
+        monthly_installment REAL,
+        profit_rate REAL,
+        start_date TEXT NOT NULL,
+        maturity_date TEXT,
+        maturity_amount REAL,
+        account_id INTEGER,
+        auto_deduct INTEGER NOT NULL DEFAULT 0,
+        notes TEXT,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        client_id TEXT,
+        sync_status TEXT NOT NULL DEFAULT 'synced'
+      )
+    ''');
   }
 
   Future<void> clearAllData() async {
@@ -204,6 +275,7 @@ class AppDatabase {
         'transactions',
         'budgets',
         'goals',
+        'deposits',
         'accounts',
         'categories',
         'contacts',
@@ -250,10 +322,17 @@ class AppDatabase {
         whereArgs: [entity, entityId, 'create'],
       );
       if (existing.isNotEmpty) {
+        final prevPayload = Map<String, dynamic>.from(
+          jsonDecode(existing.first['payload'] as String) as Map<String, dynamic>,
+        );
+        final merged = Map<String, dynamic>.from(payload);
+        if (prevPayload['clientId'] != null && merged['clientId'] == null) {
+          merged['clientId'] = prevPayload['clientId'];
+        }
         await txn.update(
           'sync_outbox',
           {
-            'payload': jsonEncode(payload),
+            'payload': jsonEncode(merged),
             'status': 'pending',
             'error_message': null,
           },
@@ -281,10 +360,17 @@ class AppDatabase {
         whereArgs: [entity, entityId, 'update', 'pending'],
       );
       if (existing.isNotEmpty) {
+        final prevPayload = Map<String, dynamic>.from(
+          jsonDecode(existing.first['payload'] as String) as Map<String, dynamic>,
+        );
+        final merged = Map<String, dynamic>.from(payload);
+        if (prevPayload['clientId'] != null && merged['clientId'] == null) {
+          merged['clientId'] = prevPayload['clientId'];
+        }
         await txn.update(
           'sync_outbox',
           {
-            'payload': jsonEncode(payload),
+            'payload': jsonEncode(merged),
             'status': 'pending',
             'error_message': null,
           },
@@ -375,6 +461,8 @@ class AppDatabase {
               where: 'to_account_id = ?', whereArgs: [tempId]);
           await txn.update('goals', {'account_id': serverId},
               where: 'account_id = ?', whereArgs: [tempId]);
+          await txn.update('deposits', {'account_id': serverId},
+              where: 'account_id = ?', whereArgs: [tempId]);
           break;
         case 'category':
           await txn.update('categories', {'id': serverId, 'sync_status': 'synced'},
@@ -412,6 +500,10 @@ class AppDatabase {
           break;
         case 'goal':
           await txn.update('goals', {'id': serverId, 'sync_status': 'synced'},
+              where: 'id = ?', whereArgs: [tempId]);
+          break;
+        case 'deposit':
+          await txn.update('deposits', {'id': serverId, 'sync_status': 'synced'},
               where: 'id = ?', whereArgs: [tempId]);
           break;
       }
@@ -475,12 +567,18 @@ class AppDatabase {
 
   Future<Map<int, double>> computeAccountBalances([DatabaseExecutor? exec]) async {
     final d = exec ?? await db;
+    final accRows = await d.rawQuery('SELECT id, opening_balance FROM accounts');
     final rows = await d.rawQuery('''
-      SELECT account_id, to_account_id, kind, amount FROM transactions
+      SELECT account_id, to_account_id, kind, amount, fee_amount FROM transactions
     ''');
     final balances = <int, double>{};
     void add(int id, double delta) {
       balances[id] = (balances[id] ?? 0.0) + delta;
+    }
+
+    for (final a in accRows) {
+      final ob = (a['opening_balance'] as num?)?.toDouble() ?? 0.0;
+      if (ob != 0.0) add(a['id'] as int, ob);
     }
 
     for (final r in rows) {
@@ -488,11 +586,15 @@ class AppDatabase {
       final toAccountId = r['to_account_id'] as int?;
       final kind = TxnKind.fromString(r['kind'] as String?);
       final amount = (r['amount'] as num).toDouble();
+      final fee = (r['fee_amount'] as num?)?.toDouble() ?? 0.0;
 
       if (kind.isInflow) {
         add(accountId, amount);
       } else {
         add(accountId, -amount);
+      }
+      if (fee > 0) {
+        add(accountId, -fee);
       }
       if (kind == TxnKind.TRANSFER && toAccountId != null) {
         add(toAccountId, amount);
@@ -555,6 +657,7 @@ class AppDatabase {
         name: r['name'] as String,
         type: AccountType.fromString(r['type'] as String?),
         currency: (r['currency'] as String?) ?? 'BDT',
+        openingBalance: (r['opening_balance'] as num?)?.toDouble() ?? 0.0,
         color: r['color'] as String?,
         icon: r['icon'] as String?,
         excludeFromTotal: (r['exclude_from_total'] as int? ?? 0) == 1,
@@ -571,6 +674,7 @@ class AppDatabase {
     required String name,
     required AccountType type,
     String currency = 'BDT',
+    double openingBalance = 0,
     String? color,
     String? icon,
     bool excludeFromTotal = false,
@@ -581,6 +685,7 @@ class AppDatabase {
       'name': name.trim(),
       'type': type.name,
       'currency': currency.trim().toUpperCase(),
+      'openingBalance': openingBalance.toStringAsFixed(2),
       'color': color,
       'icon': icon,
       'excludeFromTotal': excludeFromTotal,
@@ -590,16 +695,19 @@ class AppDatabase {
     return d.transaction((txn) async {
       if (id == null) {
         final tempId = await _allocateTempId(txn);
+        final clientId = _uuid.v4();
         await txn.insert('accounts', {
           'id': tempId,
           'name': name.trim(),
           'type': type.name,
           'currency': currency.trim().toUpperCase(),
+          'opening_balance': openingBalance,
           'color': color,
           'icon': icon,
           'exclude_from_total': excludeFromTotal ? 1 : 0,
           'sort_order': sortOrder,
           'archived_at': null,
+          'client_id': clientId,
           'sync_status': 'pending_create',
         });
         await _enqueueMutation(
@@ -607,7 +715,7 @@ class AppDatabase {
           entity: 'account',
           action: 'create',
           entityId: tempId,
-          payload: payload,
+          payload: {...payload, 'clientId': clientId},
         );
         return tempId;
       } else {
@@ -617,6 +725,7 @@ class AppDatabase {
             'name': name.trim(),
             'type': type.name,
             'currency': currency.trim().toUpperCase(),
+            'opening_balance': openingBalance,
             'color': color,
             'icon': icon,
             'exclude_from_total': excludeFromTotal ? 1 : 0,
@@ -731,6 +840,7 @@ class AppDatabase {
     return d.transaction((txn) async {
       if (id == null) {
         final tempId = await _allocateTempId(txn);
+        final clientId = _uuid.v4();
         await txn.insert('categories', {
           'id': tempId,
           'name': name.trim(),
@@ -740,6 +850,7 @@ class AppDatabase {
           'color': color,
           'icon': icon,
           'archived_at': null,
+          'client_id': clientId,
           'sync_status': 'pending_create',
         });
         await _enqueueMutation(
@@ -747,7 +858,7 @@ class AppDatabase {
           entity: 'category',
           action: 'create',
           entityId: tempId,
-          payload: payload,
+          payload: {...payload, 'clientId': clientId},
         );
         return tempId;
       } else {
@@ -901,6 +1012,7 @@ class AppDatabase {
     return d.transaction((txn) async {
       if (id == null) {
         final tempId = await _allocateTempId(txn);
+        final clientId = _uuid.v4();
         await txn.insert('contacts', {
           'id': tempId,
           'name': name.trim(),
@@ -909,6 +1021,7 @@ class AppDatabase {
           'email': cleanEmail,
           'notes': cleanNotes,
           'archived_at': null,
+          'client_id': clientId,
           'sync_status': 'pending_create',
         });
         await _enqueueMutation(
@@ -916,7 +1029,7 @@ class AppDatabase {
           entity: 'contact',
           action: 'create',
           entityId: tempId,
-          payload: payload,
+          payload: {...payload, 'clientId': clientId},
         );
         return tempId;
       } else {
@@ -1064,10 +1177,12 @@ class AppDatabase {
     return d.transaction((txn) async {
       if (id == null) {
         final tempId = await _allocateTempId(txn);
+        final clientId = _uuid.v4();
         await txn.insert('tags', {
           'id': tempId,
           'name': clean,
           'color': color,
+          'client_id': clientId,
           'sync_status': 'pending_create',
         });
         await _enqueueMutation(
@@ -1075,7 +1190,7 @@ class AppDatabase {
           entity: 'tag',
           action: 'create',
           entityId: tempId,
-          payload: payload,
+          payload: {...payload, 'clientId': clientId},
         );
         return tempId;
       } else {
@@ -1206,6 +1321,7 @@ class AppDatabase {
         id: id,
         kind: TxnKind.fromString(r['kind'] as String?),
         amount: (r['amount'] as num).toDouble(),
+        feeAmount: (r['fee_amount'] as num?)?.toDouble() ?? 0.0,
         txnDate: r['txn_date'] as String,
         accountId: r['account_id'] as int,
         toAccountId: r['to_account_id'] as int?,
@@ -1232,6 +1348,7 @@ class AppDatabase {
     int? id,
     required TxnKind kind,
     required double amount,
+    double feeAmount = 0,
     required String txnDate,
     required int accountId,
     int? toAccountId,
@@ -1243,6 +1360,7 @@ class AppDatabase {
     List<int> tagIds = const [],
   }) async {
     final d = await db;
+    final cleanFee = feeAmount < 0 ? 0.0 : feeAmount;
     final cleanDate = Formatters.dateOnly(txnDate);
     final cleanDue = (kind == TxnKind.BORROW || kind == TxnKind.LEND) &&
             dueDate != null &&
@@ -1260,6 +1378,7 @@ class AppDatabase {
     final payload = {
       'kind': kind.name,
       'amount': amount.toStringAsFixed(2),
+      'feeAmount': cleanFee.toStringAsFixed(2),
       'txnDate': cleanDate,
       'accountId': accountId,
       'toAccountId': cleanToAccount,
@@ -1275,10 +1394,12 @@ class AppDatabase {
       final int targetId;
       if (id == null) {
         targetId = await _allocateTempId(txn);
+        final clientId = _uuid.v4();
         await txn.insert('transactions', {
           'id': targetId,
           'kind': kind.name,
           'amount': amount,
+          'fee_amount': cleanFee,
           'txn_date': cleanDate,
           'account_id': accountId,
           'to_account_id': cleanToAccount,
@@ -1288,6 +1409,7 @@ class AppDatabase {
           'due_date': cleanDue,
           'loan_id': cleanLoan,
           'created_at': DateTime.now().toIso8601String(),
+          'client_id': clientId,
           'sync_status': 'pending_create',
         });
         await _enqueueMutation(
@@ -1295,7 +1417,7 @@ class AppDatabase {
           entity: 'transaction',
           action: 'create',
           entityId: targetId,
-          payload: payload,
+          payload: {...payload, 'clientId': clientId},
         );
       } else {
         targetId = id;
@@ -1304,6 +1426,7 @@ class AppDatabase {
           {
             'kind': kind.name,
             'amount': amount,
+            'fee_amount': cleanFee,
             'txn_date': cleanDate,
             'account_id': accountId,
             'to_account_id': cleanToAccount,
@@ -1446,6 +1569,7 @@ class AppDatabase {
     return d.transaction((txn) async {
       if (id == null) {
         final tempId = await _allocateTempId(txn);
+        final clientId = _uuid.v4();
         await txn.insert('budgets', {
           'id': tempId,
           'category_id': categoryId,
@@ -1453,6 +1577,7 @@ class AppDatabase {
           'alert_threshold': alertThreshold,
           'rollover': rollover ? 1 : 0,
           'is_active': isActive ? 1 : 0,
+          'client_id': clientId,
           'sync_status': 'pending_create',
         });
         await _enqueueMutation(
@@ -1460,7 +1585,7 @@ class AppDatabase {
           entity: 'budget',
           action: 'create',
           entityId: tempId,
-          payload: payload,
+          payload: {...payload, 'clientId': clientId},
         );
         return tempId;
       } else {
@@ -1584,6 +1709,7 @@ class AppDatabase {
     return d.transaction((txn) async {
       if (id == null) {
         final tempId = await _allocateTempId(txn);
+        final clientId = _uuid.v4();
         await txn.insert('goals', {
           'id': tempId,
           'name': name.trim(),
@@ -1594,6 +1720,7 @@ class AppDatabase {
           'color': color,
           'icon': null,
           'achieved_at': null,
+          'client_id': clientId,
           'sync_status': 'pending_create',
         });
         await _enqueueMutation(
@@ -1601,7 +1728,7 @@ class AppDatabase {
           entity: 'goal',
           action: 'create',
           entityId: tempId,
-          payload: payload,
+          payload: {...payload, 'clientId': clientId},
         );
         return tempId;
       } else {
@@ -1693,6 +1820,203 @@ class AppDatabase {
     });
   }
 
+  // ── Deposit Schemes (DPS / FDR / Sanchaypatra / Somiti) ────────────────────
+
+  Future<List<DepositSchemeModel>> listDeposits() async {
+    final d = await db;
+    final rows = await d.rawQuery('''
+      SELECT ds.*, a.name AS account_name
+      FROM deposits ds
+      LEFT JOIN accounts a ON a.id = ds.account_id
+      ORDER BY ds.is_active DESC, COALESCE(ds.maturity_date, '9999-12-31') ASC, ds.name ASC
+    ''');
+    return rows
+        .map(
+          (r) => DepositSchemeModel(
+            id: r['id'] as int,
+            name: r['name'] as String,
+            type: DepositSchemeType.fromString(r['type'] as String?),
+            institution: r['institution'] as String?,
+            principal: (r['principal'] as num?)?.toDouble() ?? 0.0,
+            monthlyInstallment: (r['monthly_installment'] as num?)?.toDouble(),
+            profitRate: (r['profit_rate'] as num?)?.toDouble(),
+            startDate: r['start_date'] as String,
+            maturityDate: r['maturity_date'] as String?,
+            maturityAmount: (r['maturity_amount'] as num?)?.toDouble(),
+            accountId: r['account_id'] as int?,
+            accountName: r['account_name'] as String?,
+            autoDeduct: (r['auto_deduct'] as int? ?? 0) == 1,
+            notes: r['notes'] as String?,
+            isActive: (r['is_active'] as int? ?? 1) == 1,
+            syncStatus: (r['sync_status'] as String?) ?? 'synced',
+          ),
+        )
+        .toList();
+  }
+
+  Future<int> saveDeposit({
+    int? id,
+    required String name,
+    required DepositSchemeType type,
+    String? institution,
+    double principal = 0,
+    double? monthlyInstallment,
+    double? profitRate,
+    required String startDate,
+    String? maturityDate,
+    double? maturityAmount,
+    int? accountId,
+    bool autoDeduct = false,
+    String? notes,
+    bool isActive = true,
+  }) async {
+    final d = await db;
+    final cleanInst = (institution?.trim().isEmpty ?? true) ? null : institution!.trim();
+    final cleanNotes = (notes?.trim().isEmpty ?? true) ? null : notes!.trim();
+    final cleanStart = Formatters.dateOnly(startDate);
+    final cleanMaturity = (maturityDate?.trim().isEmpty ?? true) ? null : Formatters.dateOnly(maturityDate);
+    final payload = {
+      'name': name.trim(),
+      'type': type.name,
+      'institution': cleanInst,
+      'principal': principal.toStringAsFixed(2),
+      'monthlyInstallment': monthlyInstallment?.toStringAsFixed(2),
+      'profitRate': profitRate?.toStringAsFixed(3),
+      'startDate': cleanStart,
+      'maturityDate': cleanMaturity,
+      'maturityAmount': maturityAmount?.toStringAsFixed(2),
+      'accountId': accountId,
+      'autoDeduct': autoDeduct,
+      'notes': cleanNotes,
+      'isActive': isActive,
+    };
+
+    return d.transaction((txn) async {
+      if (id == null) {
+        final tempId = await _allocateTempId(txn);
+        final clientId = _uuid.v4();
+        await txn.insert('deposits', {
+          'id': tempId,
+          'name': name.trim(),
+          'type': type.name,
+          'institution': cleanInst,
+          'principal': principal,
+          'monthly_installment': monthlyInstallment,
+          'profit_rate': profitRate,
+          'start_date': cleanStart,
+          'maturity_date': cleanMaturity,
+          'maturity_amount': maturityAmount,
+          'account_id': accountId,
+          'auto_deduct': autoDeduct ? 1 : 0,
+          'notes': cleanNotes,
+          'is_active': isActive ? 1 : 0,
+          'client_id': clientId,
+          'sync_status': 'pending_create',
+        });
+        await _enqueueMutation(
+          txn,
+          entity: 'deposit',
+          action: 'create',
+          entityId: tempId,
+          payload: {...payload, 'clientId': clientId},
+        );
+        return tempId;
+      } else {
+        await txn.update(
+          'deposits',
+          {
+            'name': name.trim(),
+            'type': type.name,
+            'institution': cleanInst,
+            'principal': principal,
+            'monthly_installment': monthlyInstallment,
+            'profit_rate': profitRate,
+            'start_date': cleanStart,
+            'maturity_date': cleanMaturity,
+            'maturity_amount': maturityAmount,
+            'account_id': accountId,
+            'auto_deduct': autoDeduct ? 1 : 0,
+            'notes': cleanNotes,
+            'is_active': isActive ? 1 : 0,
+            'sync_status': id < 0 ? 'pending_create' : 'pending_update',
+          },
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+        await _enqueueMutation(
+          txn,
+          entity: 'deposit',
+          action: 'update',
+          entityId: id,
+          payload: payload,
+        );
+        return id;
+      }
+    });
+  }
+
+  Future<void> contributeToDeposit(int id, double delta) async {
+    final d = await db;
+    await d.transaction((txn) async {
+      final rows = await txn.query('deposits', where: 'id = ?', whereArgs: [id]);
+      if (rows.isEmpty) return;
+      final current = (rows.first['principal'] as num?)?.toDouble() ?? 0.0;
+      final next = math.max(0.0, current + delta);
+      await txn.update(
+        'deposits',
+        {
+          'principal': next,
+          'sync_status': id < 0 ? 'pending_create' : 'pending_update',
+        },
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      if (id < 0) {
+        final existing = await txn.query(
+          'sync_outbox',
+          where: 'entity = ? AND entity_id = ? AND action = ?',
+          whereArgs: ['deposit', id, 'create'],
+        );
+        if (existing.isNotEmpty) {
+          final pMap = Map<String, dynamic>.from(
+            jsonDecode(existing.first['payload'] as String) as Map<String, dynamic>,
+          );
+          pMap['principal'] = next.toStringAsFixed(2);
+          await txn.update(
+            'sync_outbox',
+            {'payload': jsonEncode(pMap)},
+            where: 'id = ?',
+            whereArgs: [existing.first['id']],
+          );
+          return;
+        }
+      }
+      await txn.insert('sync_outbox', {
+        'entity': 'deposit',
+        'action': 'contribute',
+        'entity_id': id,
+        'payload': jsonEncode({'amount': delta.toStringAsFixed(2)}),
+        'status': 'pending',
+        'error_message': null,
+        'created_at': DateTime.now().toIso8601String(),
+      });
+    });
+  }
+
+  Future<void> deleteDeposit(int id) async {
+    final d = await db;
+    await d.transaction((txn) async {
+      await txn.delete('deposits', where: 'id = ?', whereArgs: [id]);
+      await _enqueueMutation(
+        txn,
+        entity: 'deposit',
+        action: 'delete',
+        entityId: id,
+        payload: {'id': id},
+      );
+    });
+  }
+
   // ── Dashboard Overview (100% Local SQLite) ─────────────────────────────────
 
   Future<DashboardData> computeDashboard() async {
@@ -1706,7 +2030,7 @@ class AppDatabase {
     final thisMonth = Formatters.currentMonthIso(now);
 
     final monthSums = await d.rawQuery('''
-      SELECT kind, SUM(amount) AS total
+      SELECT kind, SUM(amount) AS total, SUM(fee_amount) AS fees
       FROM transactions
       WHERE substr(txn_date, 1, 7) = ?
       GROUP BY kind
@@ -1716,8 +2040,10 @@ class AppDatabase {
     for (final r in monthSums) {
       final k = r['kind'] as String?;
       final v = (r['total'] as num?)?.toDouble() ?? 0.0;
-      if (k == 'INCOME') monthIncome = v;
-      if (k == 'EXPENSE') monthExpense = v;
+      final fee = (r['fees'] as num?)?.toDouble() ?? 0.0;
+      if (k == 'INCOME') monthIncome += v;
+      if (k == 'EXPENSE') monthExpense += v;
+      monthExpense += fee;
     }
 
     final debts = await _computeDebtSummaries(d);
@@ -1735,9 +2061,9 @@ class AppDatabase {
     });
     final startYm = months.first;
     final seriesRows = await d.rawQuery('''
-      SELECT substr(txn_date, 1, 7) AS ym, kind, SUM(amount) AS total
+      SELECT substr(txn_date, 1, 7) AS ym, kind, SUM(amount) AS total, SUM(fee_amount) AS fees
       FROM transactions
-      WHERE kind IN ('INCOME', 'EXPENSE') AND substr(txn_date, 1, 7) >= ?
+      WHERE substr(txn_date, 1, 7) >= ?
       GROUP BY ym, kind
     ''', [startYm]);
     final incMap = <String, double>{};
@@ -1745,8 +2071,10 @@ class AppDatabase {
     for (final r in seriesRows) {
       final ym = r['ym'] as String;
       final total = (r['total'] as num?)?.toDouble() ?? 0.0;
-      if (r['kind'] == 'INCOME') incMap[ym] = total;
-      if (r['kind'] == 'EXPENSE') expMap[ym] = total;
+      final fees = (r['fees'] as num?)?.toDouble() ?? 0.0;
+      if (r['kind'] == 'INCOME') incMap[ym] = (incMap[ym] ?? 0.0) + total;
+      if (r['kind'] == 'EXPENSE') expMap[ym] = (expMap[ym] ?? 0.0) + total;
+      if (fees > 0) expMap[ym] = (expMap[ym] ?? 0.0) + fees;
     }
     final cashflow = months
         .map(
@@ -1819,6 +2147,7 @@ class AppDatabase {
     required List<TransactionModel> transactions,
     required List<BudgetModel> budgets,
     required List<GoalModel> goals,
+    List<DepositSchemeModel> deposits = const [],
   }) async {
     final d = await db;
     await d.transaction((txn) async {
@@ -1868,6 +2197,7 @@ class AppDatabase {
               'name': a.name,
               'type': a.type.name,
               'currency': a.currency,
+              'opening_balance': a.openingBalance,
               'color': a.color,
               'icon': a.icon,
               'exclude_from_total': a.excludeFromTotal ? 1 : 0,
@@ -1962,6 +2292,7 @@ class AppDatabase {
               'id': t.id,
               'kind': t.kind.name,
               'amount': t.amount,
+              'fee_amount': t.feeAmount,
               'txn_date': t.txnDate,
               'account_id': t.accountId,
               'to_account_id': t.toAccountId,
@@ -2034,6 +2365,253 @@ class AppDatabase {
           );
         },
       );
+
+      final depById = {for (final dp in deposits) dp.id: dp};
+      await syncTable(
+        table: 'deposits',
+        entity: 'deposit',
+        serverIds: depById.keys,
+        upsertOne: (id) async {
+          final dp = depById[id]!;
+          await txn.insert(
+            'deposits',
+            {
+              'id': dp.id,
+              'name': dp.name,
+              'type': dp.type.name,
+              'institution': dp.institution,
+              'principal': dp.principal,
+              'monthly_installment': dp.monthlyInstallment,
+              'profit_rate': dp.profitRate,
+              'start_date': dp.startDate,
+              'maturity_date': dp.maturityDate,
+              'maturity_amount': dp.maturityAmount,
+              'account_id': dp.accountId,
+              'auto_deduct': dp.autoDeduct ? 1 : 0,
+              'notes': dp.notes,
+              'is_active': dp.isActive ? 1 : 0,
+              'sync_status': 'synced',
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        },
+      );
+    });
+  }
+
+  /// Merges either a full server snapshot or an incremental delta + tombstones from `GET /api/sync`.
+  Future<void> applyDeltaSnapshot({
+    required bool full,
+    required List<AccountModel> accounts,
+    required List<CategoryModel> categories,
+    required List<ContactModel> contacts,
+    required List<TagModel> tags,
+    required List<TransactionModel> transactions,
+    required List<BudgetModel> budgets,
+    required List<GoalModel> goals,
+    List<DepositSchemeModel> deposits = const [],
+    required List<SyncTombstoneRecord> deleted,
+  }) async {
+    if (full) {
+      await replaceServerSnapshot(
+        accounts: accounts,
+        categories: categories,
+        contacts: contacts,
+        tags: tags,
+        transactions: transactions,
+        budgets: budgets,
+        goals: goals,
+        deposits: deposits,
+      );
+      return;
+    }
+
+    final d = await db;
+    const entityTables = {
+      'account': 'accounts',
+      'category': 'categories',
+      'contact': 'contacts',
+      'tag': 'tags',
+      'transaction': 'transactions',
+      'budget': 'budgets',
+      'goal': 'goals',
+      'deposit': 'deposits',
+    };
+
+    await d.transaction((txn) async {
+      final outbox = await txn.query('sync_outbox');
+      final dirtyByEntity = <String, Set<int>>{};
+      for (final o in outbox) {
+        (dirtyByEntity[o['entity'] as String] ??= {}).add(o['entity_id'] as int);
+      }
+      bool isDirty(String entity, int id) => dirtyByEntity[entity]?.contains(id) ?? false;
+
+      // 1. Apply tombstones for server-side hard deletes
+      for (final t in deleted) {
+        final table = entityTables[t.entity];
+        if (table == null || isDirty(t.entity, t.entityId)) continue;
+        await txn.delete(table, where: 'id = ?', whereArgs: [t.entityId]);
+        if (table == 'transactions') {
+          await txn.delete('transaction_tags', where: 'transaction_id = ?', whereArgs: [t.entityId]);
+        } else if (table == 'tags') {
+          await txn.delete('transaction_tags', where: 'tag_id = ?', whereArgs: [t.entityId]);
+        }
+      }
+
+      // 2. Upsert changed records
+      for (final a in accounts) {
+        if (isDirty('account', a.id)) continue;
+        await txn.insert(
+          'accounts',
+          {
+            'id': a.id,
+            'name': a.name,
+            'type': a.type.name,
+            'currency': a.currency,
+            'opening_balance': a.openingBalance,
+            'color': a.color,
+            'icon': a.icon,
+            'exclude_from_total': a.excludeFromTotal ? 1 : 0,
+            'sort_order': a.sortOrder,
+            'archived_at': a.archivedAt,
+            'sync_status': 'synced',
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      for (final c in categories) {
+        if (isDirty('category', c.id)) continue;
+        await txn.insert(
+          'categories',
+          {
+            'id': c.id,
+            'name': c.name,
+            'kind': c.kind.name,
+            'is_group': c.isGroup ? 1 : 0,
+            'parent_id': c.parentId,
+            'color': c.color,
+            'icon': c.icon,
+            'archived_at': c.archivedAt,
+            'sync_status': 'synced',
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      for (final c in contacts) {
+        if (isDirty('contact', c.id)) continue;
+        await txn.insert(
+          'contacts',
+          {
+            'id': c.id,
+            'name': c.name,
+            'kind': c.kind.name,
+            'phone': c.phone,
+            'email': c.email,
+            'notes': c.notes,
+            'archived_at': c.archivedAt,
+            'sync_status': 'synced',
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      for (final t in tags) {
+        if (isDirty('tag', t.id)) continue;
+        await txn.insert(
+          'tags',
+          {'id': t.id, 'name': t.name, 'color': t.color, 'sync_status': 'synced'},
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      for (final t in transactions) {
+        if (isDirty('transaction', t.id)) continue;
+        await txn.insert(
+          'transactions',
+          {
+            'id': t.id,
+            'kind': t.kind.name,
+            'amount': t.amount,
+            'fee_amount': t.feeAmount,
+            'txn_date': t.txnDate,
+            'account_id': t.accountId,
+            'to_account_id': t.toAccountId,
+            'category_id': t.categoryId,
+            'contact_id': t.contactId,
+            'notes': t.notes,
+            'due_date': t.dueDate,
+            'loan_id': t.loanId,
+            'created_at': t.createdAt,
+            'sync_status': 'synced',
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+        await txn.delete('transaction_tags', where: 'transaction_id = ?', whereArgs: [t.id]);
+        for (final tg in t.tags) {
+          await txn.insert(
+            'transaction_tags',
+            {'transaction_id': t.id, 'tag_id': tg.id},
+            conflictAlgorithm: ConflictAlgorithm.ignore,
+          );
+        }
+      }
+      for (final b in budgets) {
+        if (isDirty('budget', b.id)) continue;
+        await txn.insert(
+          'budgets',
+          {
+            'id': b.id,
+            'category_id': b.categoryId,
+            'amount': b.amount,
+            'alert_threshold': b.alertThreshold,
+            'rollover': b.rollover ? 1 : 0,
+            'is_active': b.isActive ? 1 : 0,
+            'sync_status': 'synced',
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      for (final g in goals) {
+        if (isDirty('goal', g.id)) continue;
+        await txn.insert(
+          'goals',
+          {
+            'id': g.id,
+            'name': g.name,
+            'target_amount': g.targetAmount,
+            'account_id': g.accountId,
+            'saved_amount': g.savedAmount,
+            'target_date': g.targetDate,
+            'color': g.color,
+            'icon': g.icon,
+            'achieved_at': g.achievedAt,
+            'sync_status': 'synced',
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      for (final dp in deposits) {
+        if (isDirty('deposit', dp.id)) continue;
+        await txn.insert(
+          'deposits',
+          {
+            'id': dp.id,
+            'name': dp.name,
+            'type': dp.type.name,
+            'institution': dp.institution,
+            'principal': dp.principal,
+            'monthly_installment': dp.monthlyInstallment,
+            'profit_rate': dp.profitRate,
+            'start_date': dp.startDate,
+            'maturity_date': dp.maturityDate,
+            'maturity_amount': dp.maturityAmount,
+            'account_id': dp.accountId,
+            'auto_deduct': dp.autoDeduct ? 1 : 0,
+            'notes': dp.notes,
+            'is_active': dp.isActive ? 1 : 0,
+            'sync_status': 'synced',
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
     });
   }
 }

@@ -33,9 +33,20 @@ class TransactionTile extends ConsumerWidget {
         ],
       ),
       subtitle: Text(subtitleParts.join(' · '), maxLines: 1, overflow: TextOverflow.ellipsis),
-      trailing: Text(
-        '$sign${Formatters.money(txn.amount, currency: ref.watch(sessionProvider).currency)}',
-        style: TextStyle(color: color, fontWeight: FontWeight.w600, fontFeatures: const [FontFeature.tabularFigures()]),
+      trailing: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          Text(
+            '$sign${Formatters.money(txn.amount, currency: ref.watch(sessionProvider).currency)}',
+            style: TextStyle(color: color, fontWeight: FontWeight.w600, fontFeatures: const [FontFeature.tabularFigures()]),
+          ),
+          if (txn.feeAmount > 0)
+            Text(
+              '+${Formatters.money(txn.feeAmount, currency: ref.watch(sessionProvider).currency)} fee',
+              style: TextStyle(fontSize: 11, color: Colors.grey.shade600, fontFeatures: const [FontFeature.tabularFigures()]),
+            ),
+        ],
       ),
     );
   }

@@ -24,6 +24,7 @@ class AppConfigStore {
   static const _kCachedUser = 'finlog.cached_user';
   static const _kCachedPlan = 'finlog.cached_plan';
   static const _kLastSyncAt = 'finlog.last_sync_at';
+  static const _kSyncCursor = 'finlog.sync_cursor';
   static const _kAccessTokenFallback = 'finlog.access_token_fb';
   static const _kRefreshTokenFallback = 'finlog.refresh_token_fb';
 
@@ -56,10 +57,7 @@ class AppConfigStore {
   final SharedPreferences _prefs;
   final FlutterSecureStorage _secure;
 
-  AppConfigStore(this._prefs)
-      : _secure = const FlutterSecureStorage(
-          aOptions: AndroidOptions(encryptedSharedPreferences: true),
-        );
+  AppConfigStore(this._prefs) : _secure = const FlutterSecureStorage();
 
   static String defaultServerUrl() {
     if (!kIsWeb && Platform.isAndroid) {
@@ -99,6 +97,16 @@ class AppConfigStore {
       await _prefs.remove(_kLastSyncAt);
     } else {
       await _prefs.setString(_kLastSyncAt, time.toIso8601String());
+    }
+  }
+
+  String? get syncCursor => _prefs.getString(_kSyncCursor);
+
+  Future<void> setSyncCursor(String? cursor) async {
+    if (cursor == null || cursor.isEmpty) {
+      await _prefs.remove(_kSyncCursor);
+    } else {
+      await _prefs.setString(_kSyncCursor, cursor);
     }
   }
 
@@ -178,6 +186,7 @@ class AppConfigStore {
     await _prefs.remove(_kCachedUser);
     await _prefs.remove(_kCachedPlan);
     await _prefs.remove(_kLastSyncAt);
+    await _prefs.remove(_kSyncCursor);
     await _prefs.remove(_kAccessTokenFallback);
     await _prefs.remove(_kRefreshTokenFallback);
     try {

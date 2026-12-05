@@ -86,6 +86,7 @@ class SessionController extends Notifier<SessionState> {
     if (previous != null && previous.id != user.id) {
       await db.clearAllData();
       await config.setLastSyncAt(null);
+      await config.setSyncCursor(null);
     }
     await config.setCachedUser(user);
     state = SessionState(user: user, plan: config.cachedPlan);
@@ -214,8 +215,9 @@ class SyncController extends Notifier<SyncState> {
 
   Future<void> discard(int outboxId) async {
     await ref.read(databaseProvider).removeOutboxItem(outboxId);
+    // Reset sync cursor so the next pull fetches a clean full snapshot to restore server state.
+    await ref.read(configProvider).setSyncCursor(null);
     await refreshCounts();
-    // A discarded change can be reverted by pulling the server copy.
     await syncNow();
   }
 }
@@ -275,6 +277,11 @@ final budgetsProvider = FutureProvider<List<BudgetModel>>((ref) {
 final goalsProvider = FutureProvider<List<GoalModel>>((ref) {
   ref.watch(dataVersionProvider);
   return ref.watch(databaseProvider).listGoals();
+});
+
+final depositsProvider = FutureProvider<List<DepositSchemeModel>>((ref) {
+  ref.watch(dataVersionProvider);
+  return ref.watch(databaseProvider).listDeposits();
 });
 
 final outboxProvider = FutureProvider<List<OutboxItem>>((ref) {

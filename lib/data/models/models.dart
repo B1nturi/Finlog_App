@@ -1,3 +1,4 @@
+// ignore_for_file: constant_identifier_names
 import '../../core/utils/formatters.dart';
 
 enum AccountType {
@@ -88,12 +89,34 @@ enum TxnKind {
       );
 }
 
+enum DepositSchemeType {
+  DPS,
+  FDR,
+  SANCHAYPATRA,
+  SOMITI,
+  OTHER;
+
+  String get label => switch (this) {
+        DepositSchemeType.DPS => 'DPS',
+        DepositSchemeType.FDR => 'FDR',
+        DepositSchemeType.SANCHAYPATRA => 'Sanchaypatra',
+        DepositSchemeType.SOMITI => 'Somiti',
+        DepositSchemeType.OTHER => 'Other',
+      };
+
+  static DepositSchemeType fromString(String? v) => DepositSchemeType.values.firstWhere(
+        (e) => e.name == v?.toUpperCase(),
+        orElse: () => DepositSchemeType.DPS,
+      );
+}
+
 class AppUser {
   final int id;
   final String name;
   final String email;
   final String role;
   final String baseCurrency;
+  final String timezone;
 
   const AppUser({
     required this.id,
@@ -101,6 +124,7 @@ class AppUser {
     required this.email,
     required this.role,
     required this.baseCurrency,
+    this.timezone = 'Asia/Dhaka',
   });
 
   factory AppUser.fromJson(Map<String, dynamic> j) => AppUser(
@@ -109,6 +133,7 @@ class AppUser {
         email: (j['email'] as String?) ?? '',
         role: (j['role'] as String?) ?? 'USER',
         baseCurrency: (j['baseCurrency'] as String?) ?? 'BDT',
+        timezone: (j['timezone'] as String?) ?? 'Asia/Dhaka',
       );
 
   Map<String, dynamic> toJson() => {
@@ -117,14 +142,16 @@ class AppUser {
         'email': email,
         'role': role,
         'baseCurrency': baseCurrency,
+        'timezone': timezone,
       };
 
-  AppUser copyWith({String? name, String? email, String? baseCurrency}) => AppUser(
+  AppUser copyWith({String? name, String? email, String? baseCurrency, String? timezone}) => AppUser(
         id: id,
         name: name ?? this.name,
         email: email ?? this.email,
         role: role,
         baseCurrency: baseCurrency ?? this.baseCurrency,
+        timezone: timezone ?? this.timezone,
       );
 }
 
@@ -165,6 +192,7 @@ class AccountModel {
   final String name;
   final AccountType type;
   final String currency;
+  final double openingBalance;
   final String? color;
   final String? icon;
   final bool excludeFromTotal;
@@ -178,6 +206,7 @@ class AccountModel {
     required this.name,
     required this.type,
     required this.currency,
+    this.openingBalance = 0,
     this.color,
     this.icon,
     this.excludeFromTotal = false,
@@ -195,6 +224,7 @@ class AccountModel {
         name: j['name'] as String,
         type: AccountType.fromString(j['type'] as String?),
         currency: (j['currency'] as String?) ?? 'BDT',
+        openingBalance: (j['openingBalance'] as num?)?.toDouble() ?? 0,
         color: j['color'] as String?,
         icon: j['icon'] as String?,
         excludeFromTotal: j['excludeFromTotal'] == true,
@@ -342,6 +372,7 @@ class TransactionModel {
   final int id;
   final TxnKind kind;
   final double amount;
+  final double feeAmount;
   final String txnDate; // YYYY-MM-DD
   final int accountId;
   final int? toAccountId;
@@ -365,6 +396,7 @@ class TransactionModel {
     required this.id,
     required this.kind,
     required this.amount,
+    this.feeAmount = 0,
     required this.txnDate,
     required this.accountId,
     this.toAccountId,
@@ -403,6 +435,7 @@ class TransactionModel {
       id: (j['id'] as num).toInt(),
       kind: TxnKind.fromString(j['kind'] as String?),
       amount: (j['amount'] as num).toDouble(),
+      feeAmount: (j['feeAmount'] as num?)?.toDouble() ?? 0,
       txnDate: Formatters.dateOnly(j['txnDate'] as String?),
       accountId: (j['accountId'] as num).toInt(),
       toAccountId: (j['toAccountId'] as num?)?.toInt(),
@@ -578,6 +611,66 @@ class GoalModel {
         percentage: (j['percentage'] as num?)?.toInt() ?? 0,
         monthlyNeeded: (j['monthlyNeeded'] as num?)?.toDouble(),
         isOverdue: j['isOverdue'] == true,
+        syncStatus: 'synced',
+      );
+}
+
+class DepositSchemeModel {
+  final int id;
+  final String name;
+  final DepositSchemeType type;
+  final String? institution;
+  final double principal;
+  final double? monthlyInstallment;
+  final double? profitRate;
+  final String startDate;
+  final String? maturityDate;
+  final double? maturityAmount;
+  final int? accountId;
+  final String? accountName;
+  final bool autoDeduct;
+  final String? notes;
+  final bool isActive;
+  final String syncStatus;
+
+  const DepositSchemeModel({
+    required this.id,
+    required this.name,
+    required this.type,
+    this.institution,
+    this.principal = 0,
+    this.monthlyInstallment,
+    this.profitRate,
+    required this.startDate,
+    this.maturityDate,
+    this.maturityAmount,
+    this.accountId,
+    this.accountName,
+    this.autoDeduct = false,
+    this.notes,
+    this.isActive = true,
+    this.syncStatus = 'synced',
+  });
+
+  bool get isPendingSync => syncStatus != 'synced';
+  bool get isMatured => maturityDate != null && maturityDate!.compareTo(Formatters.todayIso()) <= 0;
+
+  factory DepositSchemeModel.fromApi(Map<String, dynamic> j) => DepositSchemeModel(
+        id: (j['id'] as num).toInt(),
+        name: j['name'] as String,
+        type: DepositSchemeType.fromString(j['type'] as String?),
+        institution: j['institution'] as String?,
+        principal: (j['principal'] as num?)?.toDouble() ?? 0,
+        monthlyInstallment: (j['monthlyInstallment'] as num?)?.toDouble(),
+        profitRate: (j['profitRate'] as num?)?.toDouble(),
+        startDate: Formatters.dateOnly(j['startDate'] as String?),
+        maturityDate: j['maturityDate'] == null ? null : Formatters.dateOnly(j['maturityDate'] as String?),
+        maturityAmount: (j['maturityAmount'] as num?)?.toDouble(),
+        accountId: (j['accountId'] as num?)?.toInt(),
+        accountName: (j['account'] as Map<String, dynamic>?)?['name'] as String?,
+        autoDeduct: j['autoDeduct'] == true,
+        notes: j['notes'] as String?,
+        isActive: j['isActive'] != false,
         syncStatus: 'synced',
       );
 }
