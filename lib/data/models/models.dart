@@ -381,6 +381,7 @@ class TransactionModel {
   final String? notes;
   final String? dueDate; // YYYY-MM-DD
   final int? loanId;
+  final List<LoanAllocationModel> settlementAllocations;
   final String createdAt;
   final String? accountName;
   final String? accountColor;
@@ -405,6 +406,7 @@ class TransactionModel {
     this.notes,
     this.dueDate,
     this.loanId,
+    this.settlementAllocations = const [],
     required this.createdAt,
     this.accountName,
     this.accountColor,
@@ -431,6 +433,7 @@ class TransactionModel {
 
   factory TransactionModel.fromApi(Map<String, dynamic> j) {
     final rawTags = (j['tags'] as List<dynamic>?) ?? const [];
+    final rawAllocations = (j['settlementAllocations'] as List<dynamic>?) ?? const [];
     return TransactionModel(
       id: (j['id'] as num).toInt(),
       kind: TxnKind.fromString(j['kind'] as String?),
@@ -444,6 +447,10 @@ class TransactionModel {
       notes: j['notes'] as String?,
       dueDate: j['dueDate'] == null ? null : Formatters.dateOnly(j['dueDate'] as String?),
       loanId: (j['loanId'] as num?)?.toInt(),
+      settlementAllocations: rawAllocations
+          .whereType<Map<String, dynamic>>()
+          .map(LoanAllocationModel.fromApi)
+          .toList(),
       createdAt: (j['createdAt'] as String?) ?? DateTime.now().toIso8601String(),
       accountName: (j['account'] as Map<String, dynamic>?)?['name'] as String?,
       accountColor: (j['account'] as Map<String, dynamic>?)?['color'] as String?,
@@ -458,6 +465,18 @@ class TransactionModel {
       syncStatus: 'synced',
     );
   }
+}
+
+class LoanAllocationModel {
+  final int loanId;
+  final double amount;
+
+  const LoanAllocationModel({required this.loanId, required this.amount});
+
+  factory LoanAllocationModel.fromApi(Map<String, dynamic> json) => LoanAllocationModel(
+        loanId: (json['loanId'] as num).toInt(),
+        amount: (json['amount'] as num).toDouble(),
+      );
 }
 
 class LoanModel {

@@ -14,11 +14,16 @@ class TransactionTile extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final color = kindColor(txn.kind);
-    final sign = txn.kind == TxnKind.TRANSFER ? '' : (txn.kind.isInflow ? '+' : '-');
+    final sign = txn.kind == TxnKind.TRANSFER
+        ? ''
+        : (txn.kind.isInflow ? '+' : '-');
     final subtitleParts = <String>[
       Formatters.friendlyDate(txn.txnDate),
-      if (txn.kind != TxnKind.TRANSFER && txn.accountName != null) txn.accountName!,
+      if (txn.kind != TxnKind.TRANSFER && txn.accountName != null)
+        txn.accountName!,
       if (txn.notes != null && txn.notes!.isNotEmpty) txn.notes!,
+      if (txn.settlementAllocations.isNotEmpty)
+        'Allocated ${txn.settlementAllocations.map((a) => Formatters.money(a.amount, currency: ref.watch(sessionProvider).currency)).join(' + ')} across loans',
     ];
     return ListTile(
       onTap: () => showFormSheet(context, TransactionForm(existing: txn)),
@@ -28,23 +33,41 @@ class TransactionTile extends ConsumerWidget {
       ),
       title: Row(
         children: [
-          Flexible(child: Text(txn.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
+          Flexible(
+            child: Text(
+              txn.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
           PendingBadge(pending: txn.isPendingSync),
         ],
       ),
-      subtitle: Text(subtitleParts.join(' · '), maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: Text(
+        subtitleParts.join(' · '),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
       trailing: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         crossAxisAlignment: CrossAxisAlignment.end,
         children: [
           Text(
             '$sign${Formatters.money(txn.amount, currency: ref.watch(sessionProvider).currency)}',
-            style: TextStyle(color: color, fontWeight: FontWeight.w600, fontFeatures: const [FontFeature.tabularFigures()]),
+            style: TextStyle(
+              color: color,
+              fontWeight: FontWeight.w600,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
           ),
           if (txn.feeAmount > 0)
             Text(
               '+${Formatters.money(txn.feeAmount, currency: ref.watch(sessionProvider).currency)} fee',
-              style: TextStyle(fontSize: 11, color: Colors.grey.shade600, fontFeatures: const [FontFeature.tabularFigures()]),
+              style: TextStyle(
+                fontSize: 11,
+                color: Colors.grey.shade600,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
             ),
         ],
       ),
@@ -73,9 +96,16 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final TxnFilter filter = (scope: 'all', kind: _kind, accountId: _accountId, contactId: null, search: _search);
+    final TxnFilter filter = (
+      scope: 'all',
+      kind: _kind,
+      accountId: _accountId,
+      contactId: null,
+      search: _search,
+    );
     final txns = ref.watch(transactionsProvider(filter));
-    final accounts = ref.watch(accountsProvider(true)).value ?? const <AccountModel>[];
+    final accounts =
+        ref.watch(accountsProvider(true)).value ?? const <AccountModel>[];
 
     return Column(
       children: [
@@ -107,7 +137,11 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
             children: [
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 4),
-                child: ChoiceChip(label: const Text('All'), selected: _kind == null, onSelected: (_) => setState(() => _kind = null)),
+                child: ChoiceChip(
+                  label: const Text('All'),
+                  selected: _kind == null,
+                  onSelected: (_) => setState(() => _kind = null),
+                ),
               ),
               for (final k in TxnKind.values)
                 Padding(
@@ -122,16 +156,30 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
                 padding: const EdgeInsets.symmetric(horizontal: 4),
                 child: PopupMenuButton<int?>(
                   initialValue: _accountId,
-                  onSelected: (v) => setState(() => _accountId = v == -999999 ? null : v),
+                  onSelected: (v) =>
+                      setState(() => _accountId = v == -999999 ? null : v),
                   itemBuilder: (_) => [
-                    const PopupMenuItem(value: -999999, child: Text('All accounts')),
-                    for (final a in accounts) PopupMenuItem(value: a.id, child: Text(a.name)),
+                    const PopupMenuItem(
+                      value: -999999,
+                      child: Text('All accounts'),
+                    ),
+                    for (final a in accounts)
+                      PopupMenuItem(value: a.id, child: Text(a.name)),
                   ],
                   child: Chip(
-                    avatar: const Icon(Icons.account_balance_wallet_outlined, size: 16),
-                    label: Text(_accountId == null
-                        ? 'Account'
-                        : accounts.where((a) => a.id == _accountId).map((a) => a.name).firstOrNull ?? 'Account'),
+                    avatar: const Icon(
+                      Icons.account_balance_wallet_outlined,
+                      size: 16,
+                    ),
+                    label: Text(
+                      _accountId == null
+                          ? 'Account'
+                          : accounts
+                                    .where((a) => a.id == _accountId)
+                                    .map((a) => a.name)
+                                    .firstOrNull ??
+                                'Account',
+                    ),
                   ),
                 ),
               ),
@@ -149,15 +197,20 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
                   message: 'Tap “Add” to record income, expenses or transfers.',
                 );
               }
-              final income = list.where((t) => t.kind == TxnKind.INCOME).fold<double>(0, (s, t) => s + t.amount);
-              final expense = list.where((t) => t.kind == TxnKind.EXPENSE).fold<double>(0, (s, t) => s + t.amount);
+              final income = list
+                  .where((t) => t.kind == TxnKind.INCOME)
+                  .fold<double>(0, (s, t) => s + t.amount);
+              final expense = list
+                  .where((t) => t.kind == TxnKind.EXPENSE)
+                  .fold<double>(0, (s, t) => s + t.amount);
               // Group by date
               final groups = <String, List<TransactionModel>>{};
               for (final t in list) {
                 (groups[t.txnDate] ??= []).add(t);
               }
               return RefreshIndicator(
-                onRefresh: () => ref.read(syncControllerProvider.notifier).syncNow(),
+                onRefresh: () =>
+                    ref.read(syncControllerProvider.notifier).syncNow(),
                 child: ListView(
                   padding: const EdgeInsets.only(bottom: 96),
                   children: [
@@ -165,23 +218,47 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
                       padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
                       child: Row(
                         children: [
-                          Text('${list.length} entries', style: TextStyle(color: Colors.grey.shade600)),
+                          Text(
+                            '${list.length} entries',
+                            style: TextStyle(color: Colors.grey.shade600),
+                          ),
                           const Spacer(),
-                          Money(income, showSign: true, style: const TextStyle(color: kIncome, fontWeight: FontWeight.w600)),
+                          Money(
+                            income,
+                            showSign: true,
+                            style: const TextStyle(
+                              color: kIncome,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
                           const SizedBox(width: 12),
-                          Money(-expense, style: const TextStyle(color: kExpense, fontWeight: FontWeight.w600)),
+                          Money(
+                            -expense,
+                            style: const TextStyle(
+                              color: kExpense,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
                         ],
                       ),
                     ),
                     for (final entry in groups.entries) ...[
                       Padding(
                         padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                        child: Text(Formatters.friendlyDate(entry.key),
-                            style: Theme.of(context).textTheme.labelLarge?.copyWith(color: Colors.grey.shade700)),
+                        child: Text(
+                          Formatters.friendlyDate(entry.key),
+                          style: Theme.of(context).textTheme.labelLarge
+                              ?.copyWith(color: Colors.grey.shade700),
+                        ),
                       ),
                       Card(
                         margin: const EdgeInsets.symmetric(horizontal: 12),
-                        child: Column(children: [for (final t in entry.value) TransactionTile(txn: t)]),
+                        child: Column(
+                          children: [
+                            for (final t in entry.value)
+                              TransactionTile(txn: t),
+                          ],
+                        ),
                       ),
                     ],
                   ],

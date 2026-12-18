@@ -6,6 +6,17 @@ import '../../data/models/models.dart';
 import '../../state/providers.dart';
 import '../widgets/common.dart';
 
+class _LoanAllocationDraft {
+  int? loanId;
+  final TextEditingController amount = TextEditingController();
+
+  _LoanAllocationDraft({this.loanId, String amountText = ''}) {
+    amount.text = amountText;
+  }
+
+  void dispose() => amount.dispose();
+}
+
 /// Create / edit any ledger entry (standard or debt). Saves to SQLite first,
 /// then queues the change for sync.
 class TransactionForm extends ConsumerStatefulWidget {
@@ -40,6 +51,8 @@ class _TransactionFormState extends ConsumerState<TransactionForm> {
   int? _categoryId;
   int? _contactId;
   int? _loanId;
+  bool _splitSettlement = false;
+  final List<_LoanAllocationDraft> _loanAllocations = [];
   final Set<int> _tagIds = {};
   bool _saving = false;
   String? _error;
@@ -61,6 +74,15 @@ class _TransactionFormState extends ConsumerState<TransactionForm> {
       _categoryId = e.categoryId;
       _contactId = e.contactId;
       _loanId = e.loanId;
+      _splitSettlement = e.settlementAllocations.isNotEmpty;
+      _loanAllocations.addAll(
+        e.settlementAllocations.map(
+          (allocation) => _LoanAllocationDraft(
+            loanId: allocation.loanId,
+            amountText: _fmt(allocation.amount),
+          ),
+        ),
+      );
       _tagIds.addAll(e.tags.map((t) => t.id));
     } else if (loan != null) {
       _kind = loan.kind == TxnKind.LEND ? TxnKind.COLLECT : TxnKind.REPAY;
@@ -83,7 +105,19 @@ class _TransactionFormState extends ConsumerState<TransactionForm> {
     _amount.dispose();
     _feeAmount.dispose();
     _notes.dispose();
+    for (final allocation in _loanAllocations) {
+      allocation.dispose();
+    }
     super.dispose();
+  }
+
+  void _resetLoanAllocations() {
+    for (final allocation in _loanAllocations) {
+      allocation.dispose();
+    }
+    _loanAllocations
+      ..clear()
+      ..addAll([_LoanAllocationDraft(), _LoanAllocationDraft()]);
   }
 
   Future<void> _save() async {
@@ -102,6 +136,59 @@ class _TransactionFormState extends ConsumerState<TransactionForm> {
       err = 'Choose who this is with';
     } else if (_dueDate != null && _dueDate!.compareTo(_date) < 0) {
       err = 'Due date cannot be before the transaction date';
+    }
+    final loanAllocations = <LoanAllocationModel>[];
+    final neededLoanKind = _kind == TxnKind.REPAY
+        ? TxnKind.BORROW
+        : (_kind == TxnKind.COLLECT ? TxnKind.LEND : null);
+    if (err == null && _splitSettlement) {
+      if (neededLoanKind == null) {
+        err = 'Only repayments and collections can be split across loans';
+      } else if (_loanAllocations.length < 2) {
+        err = 'Choose at least two loans';
+      } else {
+        final selectedLoanIds = <int>{};
+        var allocatedTotal = 0.0;
+        for (final allocation in _loanAllocations) {
+          final value = parseAmount(allocation.amount.text);
+          if (allocation.loanId == null || value == null || value <= 0) {
+            err = 'Choose a loan and enter a positive amount for each allocation';
+            break;
+          }
+          if (!selectedLoanIds.add(allocation.loanId!)) {
+            err = 'Choose each loan only once';
+            break;
+          }
+          allocatedTotal += value;
+          loanAllocations.add(LoanAllocationModel(loanId: allocation.loanId!, amount: value));
+        }
+        if (err == null && (allocatedTotal - amount!).abs() > 0.0001) {
+          err = 'Loan allocations must add up to the payment amount';
+        }
+        if (err == null) {
+          try {
+            final availableLoans = await ref.read(databaseProvider).listLoans(contactId: _contactId);
+            for (final allocation in loanAllocations) {
+              final loan = availableLoans.where((item) => item.id == allocation.loanId).firstOrNull;
+              if (loan == null || loan.kind != neededLoanKind) {
+                err = 'A selected loan is no longer available for this payment';
+                break;
+              }
+              final previouslyAllocated = widget.existing?.settlementAllocations
+                      .where((item) => item.loanId == allocation.loanId)
+                      .fold<double>(0, (total, item) => total + item.amount) ??
+                  0.0;
+              if (allocation.amount > loan.outstanding + previouslyAllocated + 0.0001) {
+                err = 'An allocation is greater than the remaining balance on its loan';
+                break;
+              }
+            }
+          } catch (e) {
+            setState(() => _error = e.toString());
+            return;
+          }
+        }
+      }
     }
     if (err != null) {
       setState(() => _error = err);
@@ -124,7 +211,8 @@ class _TransactionFormState extends ConsumerState<TransactionForm> {
             contactId: _contactId,
             notes: _notes.text,
             dueDate: _dueDate,
-            loanId: _loanId,
+            loanId: _splitSettlement ? null : _loanId,
+            loanAllocations: loanAllocations,
             tagIds: _tagIds.toList(),
           );
       await ref.read(syncControllerProvider.notifier).afterLocalWrite();
@@ -170,9 +258,17 @@ class _TransactionFormState extends ConsumerState<TransactionForm> {
             : null;
     final catOptions = wantedCat == null ? <CategoryModel>[] : categories.where((c) => c.kind == wantedCat && !c.isGroup).toList();
     final neededLoanKind = _kind == TxnKind.REPAY ? TxnKind.BORROW : (_kind == TxnKind.COLLECT ? TxnKind.LEND : null);
+    final allocatedLoanIds = {
+      ..._loanAllocations.map((allocation) => allocation.loanId).whereType<int>(),
+      ...?widget.existing?.settlementAllocations.map((allocation) => allocation.loanId),
+    };
     final loanOptions = neededLoanKind == null
         ? <LoanModel>[]
-        : loans.where((l) => l.kind == neededLoanKind && (!l.isSettled || l.id == _loanId)).toList();
+        : loans.where((l) => l.kind == neededLoanKind && (!l.isSettled || l.id == _loanId || allocatedLoanIds.contains(l.id))).toList();
+    final allocatedTotal = _loanAllocations.fold<double>(
+      0,
+      (total, allocation) => total + (parseAmount(allocation.amount.text) ?? 0),
+    );
 
     // Keep selections valid when switching kind.
     if (_categoryId != null && !catOptions.any((c) => c.id == _categoryId)) _categoryId = null;
@@ -200,7 +296,13 @@ class _TransactionFormState extends ConsumerState<TransactionForm> {
             ],
             selected: {_kind},
             showSelectedIcon: false,
-            onSelectionChanged: (s) => setState(() => _kind = s.first),
+            onSelectionChanged: (s) => setState(() {
+              if (_kind == s.first) return;
+              _kind = s.first;
+              _loanId = null;
+              _splitSettlement = false;
+              _resetLoanAllocations();
+            }),
           ),
           const SizedBox(height: 16),
           TextField(
@@ -212,6 +314,9 @@ class _TransactionFormState extends ConsumerState<TransactionForm> {
               labelText: 'Amount',
               prefixText: '${Formatters.currencySymbol(ref.watch(sessionProvider).currency)} ',
             ),
+            onChanged: (_) {
+              if (_splitSettlement) setState(() {});
+            },
           ),
           const SizedBox(height: 12),
           TextField(
@@ -277,6 +382,8 @@ class _TransactionFormState extends ConsumerState<TransactionForm> {
                 onChanged: (v) => setState(() {
                   _contactId = v;
                   _loanId = null;
+                  _splitSettlement = false;
+                  _resetLoanAllocations();
                 }),
               ),
           ],
@@ -286,22 +393,117 @@ class _TransactionFormState extends ConsumerState<TransactionForm> {
           ],
           if (neededLoanKind != null && loanOptions.isNotEmpty) ...[
             const SizedBox(height: 12),
-            DropdownButtonFormField<int?>(
-              key: ValueKey('loan-$_kind-$_contactId'),
-              initialValue: _loanId,
-              isExpanded: true,
-              decoration: const InputDecoration(labelText: 'Settles loan (optional)', prefixIcon: Icon(Icons.link)),
-              items: [
-                const DropdownMenuItem<int?>(value: null, child: Text('— General payment —')),
-                for (final l in loanOptions)
-                  DropdownMenuItem<int?>(
-                    value: l.id,
-                    child: Text('${Formatters.friendlyDate(l.txnDate)} · ${money(ref, l.outstanding)} outstanding',
-                        overflow: TextOverflow.ellipsis),
-                  ),
+            SegmentedButton<bool>(
+              segments: const [
+                ButtonSegment(value: false, label: Text('One loan')),
+                ButtonSegment(value: true, label: Text('Split across loans')),
               ],
-              onChanged: (v) => setState(() => _loanId = v),
+              selected: {_splitSettlement},
+              showSelectedIcon: false,
+              onSelectionChanged: (selection) => setState(() {
+                _splitSettlement = selection.first;
+                if (_splitSettlement) {
+                  _loanId = null;
+                  if (_loanAllocations.length < 2) _resetLoanAllocations();
+                }
+              }),
             ),
+            const SizedBox(height: 10),
+            if (!_splitSettlement)
+              DropdownButtonFormField<int?>(
+                key: ValueKey('loan-$_kind-$_contactId'),
+                initialValue: _loanId,
+                isExpanded: true,
+                decoration: InputDecoration(
+                  labelText: 'Settles which ${neededLoanKind == TxnKind.BORROW ? 'loan you took' : 'loan you gave'}? (optional)',
+                  prefixIcon: const Icon(Icons.link),
+                ),
+                items: [
+                  const DropdownMenuItem<int?>(value: null, child: Text('— General payment —')),
+                  for (final l in loanOptions)
+                    DropdownMenuItem<int?>(
+                      value: l.id,
+                      child: Text('${Formatters.friendlyDate(l.txnDate)} · ${money(ref, l.outstanding)} outstanding',
+                          overflow: TextOverflow.ellipsis),
+                    ),
+                ],
+                onChanged: (v) => setState(() => _loanId = v),
+              )
+            else ...[
+              const Text(
+                'Allocate this single account payment across multiple loans. Allocations must equal the payment amount.',
+                style: TextStyle(fontSize: 12, color: Colors.black54),
+              ),
+              Text(
+                'Allocated ${Formatters.money(allocatedTotal, currency: ref.watch(sessionProvider).currency)} of ${Formatters.money(parseAmount(_amount.text) ?? 0, currency: ref.watch(sessionProvider).currency)}',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: (allocatedTotal - (parseAmount(_amount.text) ?? 0)).abs() <= 0.0001 ? kIncome : kDebt,
+                ),
+              ),
+              const SizedBox(height: 8),
+              for (final entry in _loanAllocations.asMap().entries)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        flex: 3,
+                        child: DropdownButtonFormField<int?>(
+                          key: ValueKey('allocation-${entry.key}-$_kind-$_contactId'),
+                          initialValue: entry.value.loanId,
+                          isExpanded: true,
+                          decoration: InputDecoration(labelText: 'Loan ${entry.key + 1}'),
+                          items: [
+                            const DropdownMenuItem<int?>(value: null, child: Text('Choose loan')),
+                            for (final loan in loanOptions.where((loan) =>
+                                loan.id == entry.value.loanId ||
+                                !_loanAllocations.any((other) =>
+                                    !identical(other, entry.value) && other.loanId == loan.id)))
+                              DropdownMenuItem<int?>(
+                                value: loan.id,
+                                child: Text(
+                                  '${Formatters.friendlyDate(loan.txnDate)} · ${money(ref, loan.outstanding)} left',
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                          ],
+                          onChanged: (value) => setState(() => entry.value.loanId = value),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        flex: 2,
+                        child: TextField(
+                          controller: entry.value.amount,
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          decoration: const InputDecoration(labelText: 'Amount'),
+                          onChanged: (_) => setState(() {}),
+                        ),
+                      ),
+                      if (_loanAllocations.length > 2)
+                        IconButton(
+                          tooltip: 'Remove loan',
+                          onPressed: () => setState(() {
+                            _loanAllocations.removeAt(entry.key).dispose();
+                          }),
+                          icon: const Icon(Icons.remove_circle_outline),
+                        ),
+                    ],
+                  ),
+                ),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: _loanAllocations.length >= 20
+                      ? null
+                      : () => setState(() => _loanAllocations.add(_LoanAllocationDraft())),
+                  icon: const Icon(Icons.add),
+                  label: const Text('Add another loan'),
+                ),
+              ),
+            ],
           ],
           const SizedBox(height: 12),
           TextField(

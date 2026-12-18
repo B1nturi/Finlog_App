@@ -54,25 +54,49 @@ class SyncEngine {
     'deposit': 'deposits',
   };
 
-  static const _refKeys = ['accountId', 'toAccountId', 'categoryId', 'parentId', 'contactId', 'loanId'];
+  static const _refKeys = [
+    'accountId',
+    'toAccountId',
+    'categoryId',
+    'parentId',
+    'contactId',
+    'loanId',
+  ];
 
   bool _running = false;
   bool get isRunning => _running;
 
   Future<SyncResult> run() async {
-    if (_running) return const SyncResult(serverReachable: true, error: 'Sync already running');
+    if (_running)
+      return const SyncResult(
+        serverReachable: true,
+        error: 'Sync already running',
+      );
     _running = true;
     try {
       if (!await api.ping()) {
-        return const SyncResult(serverReachable: false, error: 'Server offline');
+        return const SyncResult(
+          serverReachable: false,
+          error: 'Server offline',
+        );
       }
       final (pushed, failed, stopError) = await _push();
       if (stopError != null) {
-        return SyncResult(serverReachable: true, pushed: pushed, failed: failed, error: stopError);
+        return SyncResult(
+          serverReachable: true,
+          pushed: pushed,
+          failed: failed,
+          error: stopError,
+        );
       }
       await _pull();
       await config.setLastSyncAt(DateTime.now());
-      return SyncResult(serverReachable: true, pushed: pushed, failed: failed, pulled: true);
+      return SyncResult(
+        serverReachable: true,
+        pushed: pushed,
+        failed: failed,
+        pulled: true,
+      );
     } on ApiException catch (e) {
       return SyncResult(serverReachable: !e.isNetwork, error: e.displayMessage);
     } catch (e) {
@@ -91,13 +115,18 @@ class SyncEngine {
     for (final initial in items) {
       if (initial.status != 'pending') continue;
       // Re-read: earlier remaps may have rewritten this item's ids.
-      final fresh = (await db.listOutbox()).where((o) => o.id == initial.id).toList();
+      final fresh = (await db.listOutbox())
+          .where((o) => o.id == initial.id)
+          .toList();
       if (fresh.isEmpty) continue;
       final item = fresh.first;
 
       final unresolved = _hasUnresolvedRef(item);
       if (unresolved) {
-        await db.markOutboxFailed(item.id, 'Depends on another item that has not synced yet');
+        await db.markOutboxFailed(
+          item.id,
+          'Depends on another item that has not synced yet',
+        );
         failed++;
         continue;
       }
@@ -108,8 +137,10 @@ class SyncEngine {
         pushed++;
       } on ApiException catch (e) {
         if (e.isNetwork) return (pushed, failed, e.displayMessage);
-        if (e.isAuth) return (pushed, failed, 'Session expired — sign in again to sync');
-        if (e.isNotFound && (item.action == 'delete' || item.action == 'update')) {
+        if (e.isAuth)
+          return (pushed, failed, 'Session expired — sign in again to sync');
+        if (e.isNotFound &&
+            (item.action == 'delete' || item.action == 'update')) {
           // Already gone on the server — nothing to do.
           await db.removeOutboxItem(item.id);
           pushed++;
@@ -134,12 +165,27 @@ class SyncEngine {
     }
     final tags = item.payload['tagIds'];
     if (tags is List && tags.any((t) => t is num && t < 0)) return true;
+    final allocations = item.payload['loanAllocations'];
+    if (allocations is List &&
+        allocations.any(
+          (allocation) =>
+              allocation is Map &&
+              allocation['loanId'] is num &&
+              (allocation['loanId'] as num) < 0,
+        )) {
+      return true;
+    }
     return false;
   }
 
   Future<void> _pushOne(OutboxItem item) async {
     final base = _paths[item.entity];
-    if (base == null) throw ApiException(status: 400, code: 'UNKNOWN', message: 'Unknown entity ${item.entity}');
+    if (base == null)
+      throw ApiException(
+        status: 400,
+        code: 'UNKNOWN',
+        message: 'Unknown entity ${item.entity}',
+      );
 
     switch (item.action) {
       case 'create':
@@ -151,7 +197,11 @@ class SyncEngine {
         } else {
           serverId = ((res as Map)['id'] as num).toInt();
         }
-        await db.remapTempId(entity: item.entity, tempId: item.entityId, serverId: serverId);
+        await db.remapTempId(
+          entity: item.entity,
+          tempId: item.entityId,
+          serverId: serverId,
+        );
         break;
       case 'update':
         await api.put('$base/${item.entityId}', item.payload);
@@ -165,7 +215,11 @@ class SyncEngine {
         await db.markEntitySynced(_tables[item.entity]!, item.entityId);
         break;
       default:
-        throw ApiException(status: 400, code: 'UNKNOWN', message: 'Unknown action ${item.action}');
+        throw ApiException(
+          status: 400,
+          code: 'UNKNOWN',
+          message: 'Unknown action ${item.action}',
+        );
     }
   }
 
@@ -188,4 +242,3 @@ class SyncEngine {
     if (resp.plan != null) await config.setCachedPlan(resp.plan);
   }
 }
-

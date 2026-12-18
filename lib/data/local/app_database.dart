@@ -65,7 +65,7 @@ class AppDatabase {
     return factory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 5,
+        version: 6,
         onCreate: (db, _) async {
           await _createSchema(db);
         },
@@ -91,6 +91,9 @@ class AppDatabase {
             await _createDepositsTable(db);
           } else if (oldVersion < 5) {
             await db.execute('ALTER TABLE deposits ADD COLUMN auto_deduct INTEGER NOT NULL DEFAULT 0');
+          }
+          if (oldVersion < 6) {
+            await _createLoanSettlementAllocations(db);
           }
         },
       ),
@@ -192,6 +195,8 @@ class AppDatabase {
     await db.execute('CREATE INDEX idx_txns_contact ON transactions(contact_id)');
     await db.execute('CREATE INDEX idx_txns_loan ON transactions(loan_id)');
 
+    await _createLoanSettlementAllocations(db);
+
     await db.execute('''
       CREATE TABLE transaction_tags (
         transaction_id INTEGER NOT NULL,
@@ -267,11 +272,24 @@ class AppDatabase {
     ''');
   }
 
+  Future<void> _createLoanSettlementAllocations(Database db) async {
+    await db.execute('''
+      CREATE TABLE loan_settlement_allocations (
+        settlement_id INTEGER NOT NULL,
+        loan_id INTEGER NOT NULL,
+        amount REAL NOT NULL,
+        PRIMARY KEY (settlement_id, loan_id)
+      )
+    ''');
+    await db.execute('CREATE INDEX idx_loan_allocations_loan ON loan_settlement_allocations(loan_id)');
+  }
+
   Future<void> clearAllData() async {
     final d = await db;
     await d.transaction((txn) async {
       for (final table in [
         'transaction_tags',
+        'loan_settlement_allocations',
         'transactions',
         'budgets',
         'goals',
@@ -491,6 +509,10 @@ class AppDatabase {
               where: 'id = ?', whereArgs: [tempId]);
           await txn.update('transactions', {'loan_id': serverId},
               where: 'loan_id = ?', whereArgs: [tempId]);
+          await txn.update('loan_settlement_allocations', {'settlement_id': serverId},
+              where: 'settlement_id = ?', whereArgs: [tempId]);
+          await txn.update('loan_settlement_allocations', {'loan_id': serverId},
+              where: 'loan_id = ?', whereArgs: [tempId]);
           await txn.update('transaction_tags', {'transaction_id': serverId},
               where: 'transaction_id = ?', whereArgs: [tempId]);
           break;
@@ -537,6 +559,19 @@ class AppDatabase {
         remapField('parentId', 'category');
         remapField('contactId', 'contact');
         remapField('loanId', 'transaction');
+
+        if (entity == 'transaction' && payload['loanAllocations'] is List) {
+          final allocations = (payload['loanAllocations'] as List)
+              .map((allocation) => Map<String, dynamic>.from(allocation as Map))
+              .toList();
+          for (final allocation in allocations) {
+            if (allocation['loanId'] == tempId) {
+              allocation['loanId'] = serverId;
+              changed = true;
+            }
+          }
+          payload['loanAllocations'] = allocations;
+        }
 
         if (entity == 'tag' && payload['tagIds'] is List) {
           final list = (payload['tagIds'] as List).map((e) => (e as num).toInt()).toList();
@@ -1114,6 +1149,15 @@ class AppDatabase {
       for (final r in settledRows)
         (r['loan_id'] as int): (r['settled'] as num?)?.toDouble() ?? 0.0,
     };
+    final allocatedRows = await d.rawQuery('''
+      SELECT loan_id, SUM(amount) AS settled
+      FROM loan_settlement_allocations
+      GROUP BY loan_id
+    ''');
+    for (final row in allocatedRows) {
+      final loanId = row['loan_id'] as int;
+      settledMap[loanId] = (settledMap[loanId] ?? 0.0) + ((row['settled'] as num?)?.toDouble() ?? 0.0);
+    }
 
     final today = Formatters.todayIso();
     final loans = rows.map((r) {
@@ -1314,6 +1358,18 @@ class AppDatabase {
       );
     }
 
+    final allocationLinks = await d.query('loan_settlement_allocations');
+    final allocationsByTxn = <int, List<LoanAllocationModel>>{};
+    for (final allocation in allocationLinks) {
+      final settlementId = allocation['settlement_id'] as int;
+      (allocationsByTxn[settlementId] ??= []).add(
+        LoanAllocationModel(
+          loanId: allocation['loan_id'] as int,
+          amount: (allocation['amount'] as num).toDouble(),
+        ),
+      );
+    }
+
     return rows.map((r) {
       final id = r['id'] as int;
       final cid = r['category_id'] as int?;
@@ -1330,6 +1386,7 @@ class AppDatabase {
         notes: r['notes'] as String?,
         dueDate: r['due_date'] as String?,
         loanId: r['loan_id'] as int?,
+        settlementAllocations: allocationsByTxn[id] ?? const [],
         createdAt: r['created_at'] as String,
         accountName: r['account_name'] as String?,
         accountColor: r['account_color'] as String?,
@@ -1357,6 +1414,7 @@ class AppDatabase {
     String? notes,
     String? dueDate,
     int? loanId,
+    List<LoanAllocationModel> loanAllocations = const [],
     List<int> tagIds = const [],
   }) async {
     final d = await db;
@@ -1374,6 +1432,9 @@ class AppDatabase {
     final cleanContact = kind.isDebt ? contactId : null;
     final cleanLoan =
         (kind == TxnKind.REPAY || kind == TxnKind.COLLECT) ? loanId : null;
+    final cleanAllocations = (kind == TxnKind.REPAY || kind == TxnKind.COLLECT)
+        ? loanAllocations
+        : const <LoanAllocationModel>[];
 
     final payload = {
       'kind': kind.name,
@@ -1387,6 +1448,10 @@ class AppDatabase {
       'notes': cleanNotes,
       'dueDate': cleanDue,
       'loanId': cleanLoan,
+      'loanAllocations': [
+        for (final allocation in cleanAllocations)
+          {'loanId': allocation.loanId, 'amount': allocation.amount.toStringAsFixed(2)},
+      ],
       'tagIds': tagIds,
     };
 
@@ -1412,6 +1477,13 @@ class AppDatabase {
           'client_id': clientId,
           'sync_status': 'pending_create',
         });
+        for (final allocation in cleanAllocations) {
+          await txn.insert('loan_settlement_allocations', {
+            'settlement_id': targetId,
+            'loan_id': allocation.loanId,
+            'amount': allocation.amount,
+          });
+        }
         await _enqueueMutation(
           txn,
           entity: 'transaction',
@@ -1440,6 +1512,18 @@ class AppDatabase {
           where: 'id = ?',
           whereArgs: [id],
         );
+        await txn.delete(
+          'loan_settlement_allocations',
+          where: 'settlement_id = ?',
+          whereArgs: [id],
+        );
+        for (final allocation in cleanAllocations) {
+          await txn.insert('loan_settlement_allocations', {
+            'settlement_id': id,
+            'loan_id': allocation.loanId,
+            'amount': allocation.amount,
+          });
+        }
         await _enqueueMutation(
           txn,
           entity: 'transaction',
@@ -1464,6 +1548,11 @@ class AppDatabase {
     final d = await db;
     await d.transaction((txn) async {
       await txn.delete('transaction_tags', where: 'transaction_id = ?', whereArgs: [id]);
+      await txn.delete(
+        'loan_settlement_allocations',
+        where: 'settlement_id = ? OR loan_id = ?',
+        whereArgs: [id, id],
+      );
       await txn.delete('transactions', where: 'id = ?', whereArgs: [id]);
       await _enqueueMutation(
         txn,
@@ -2173,6 +2262,11 @@ class AppDatabase {
             await txn.delete(table, where: 'id = ?', whereArgs: [id]);
             if (table == 'transactions') {
               await txn.delete('transaction_tags', where: 'transaction_id = ?', whereArgs: [id]);
+              await txn.delete(
+                'loan_settlement_allocations',
+                where: 'settlement_id = ? OR loan_id = ?',
+                whereArgs: [id, id],
+              );
             }
           }
         }
@@ -2306,6 +2400,22 @@ class AppDatabase {
             },
             conflictAlgorithm: ConflictAlgorithm.replace,
           );
+          await txn.delete(
+            'loan_settlement_allocations',
+            where: 'settlement_id = ?',
+            whereArgs: [t.id],
+          );
+          for (final allocation in t.settlementAllocations) {
+            await txn.insert(
+              'loan_settlement_allocations',
+              {
+                'settlement_id': t.id,
+                'loan_id': allocation.loanId,
+                'amount': allocation.amount,
+              },
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+          }
           await txn.delete('transaction_tags', where: 'transaction_id = ?', whereArgs: [t.id]);
           for (final tg in t.tags) {
             await txn.insert(
@@ -2453,6 +2563,11 @@ class AppDatabase {
         await txn.delete(table, where: 'id = ?', whereArgs: [t.entityId]);
         if (table == 'transactions') {
           await txn.delete('transaction_tags', where: 'transaction_id = ?', whereArgs: [t.entityId]);
+          await txn.delete(
+            'loan_settlement_allocations',
+            where: 'settlement_id = ? OR loan_id = ?',
+            whereArgs: [t.entityId, t.entityId],
+          );
         } else if (table == 'tags') {
           await txn.delete('transaction_tags', where: 'tag_id = ?', whereArgs: [t.entityId]);
         }
@@ -2544,6 +2659,22 @@ class AppDatabase {
           },
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
+        await txn.delete(
+          'loan_settlement_allocations',
+          where: 'settlement_id = ?',
+          whereArgs: [t.id],
+        );
+        for (final allocation in t.settlementAllocations) {
+          await txn.insert(
+            'loan_settlement_allocations',
+            {
+              'settlement_id': t.id,
+              'loan_id': allocation.loanId,
+              'amount': allocation.amount,
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
         await txn.delete('transaction_tags', where: 'transaction_id = ?', whereArgs: [t.id]);
         for (final tg in t.tags) {
           await txn.insert(
